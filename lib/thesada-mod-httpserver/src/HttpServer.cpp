@@ -273,12 +273,14 @@ static bool _checkAuth(AsyncWebServerRequest* req, bool hasSideEffect = false,
   bool          basicDecoded = false;
   if (req->hasHeader("Authorization")) {
     const String& authHeader = req->header("Authorization");
-    if (authHeader.startsWith("Bearer ")) {
+    const char* cred = nullptr;
+    const WebAuthScheme scheme = webAuthScheme(authHeader.c_str(), &cred);
+    if (scheme == WEB_AUTH_BEARER) {
       bearerOffered = true;
-      bearerValid = _validateToken(authHeader.substring(7).c_str());
-    } else if (authHeader.startsWith("Basic ")) {
+      bearerValid = _validateToken(cred);
+    } else if (scheme == WEB_AUTH_BASIC) {
       basicOffered = true;
-      const char* b64 = authHeader.c_str() + 6;
+      const char* b64 = cred;
       basicDecoded = mbedtls_base64_decode(basicBuf, sizeof(basicBuf), &basicLen,
                                            (const unsigned char*)b64, strlen(b64)) == 0;
     }
@@ -642,6 +644,8 @@ void HttpServer::begin() {
 
 // Send a log line to all connected WebSocket terminal clients
 void HttpServer::broadcastLog(const char* line) {
+  // pumpConsole can narrow the mode deep in a wait, before loop() closes the terminal.
+  if (!shellModeHttpSurfaceAllowed(Shell::mode(), HTTP_SURFACE_TERMINAL)) return;
   _ws.textAll(line);
 }
 
@@ -667,6 +671,11 @@ void HttpServer::loop() {
     Log::info(TAG, "web.server_started port=80 deferred=true");
   }
   _ws.cleanupClients();  // required by ESPAsyncWebServer 3.x to drain the WS send queue
+  // A mode narrowed after the handshake closes the terminal already open.
+  if (_ws.count() > 0 && !shellModeHttpSurfaceAllowed(Shell::mode(), HTTP_SURFACE_TERMINAL)) {
+    Log::kvfw(TAG, "web.ws_closed reason=shell_mode clients=%u", (unsigned)_ws.count());
+    _ws.closeAll();
+  }
   if (_restartPending) {
     Log::info(TAG, "web.restart reason=api_request");
     // A deferred reply leaves on async_tcp's next poll, up to 500 ms away.

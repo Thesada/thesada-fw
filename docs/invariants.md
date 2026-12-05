@@ -264,7 +264,8 @@ Fixed 2026-11-03 (fw#50): until then the cellular client never set a CA,
 so cellular OTA ran unverified TLS whatever the config said.
 
 `httpsGet` reads the body by `Content-Length` only, so a response with a
-`Transfer-Encoding` other than identity (`httpHeaderFramed`) is refused with
+`Transfer-Encoding` other than identity (`httpHeaderFramed`, the value in
+any case, trailing blanks ignored) is refused with
 `cellular.https_get_failed reason=transfer_encoding` before any body byte
 reaches the callback. Chunk framing used to land in the OTA SHA or the
 manifest parse with no hint why. The WiFi path's `HTTPClient` dechunks.
@@ -321,7 +322,7 @@ A handshake still waiting on the peer when its budget runs out logs
 `WANT_READ`, so a slow link and a protocol stall read apart in the log.
 `test/test_tls_policy` covers it under the 95% floor on `tls_policy.h`.
 
-Dated 2026-11-29
+Dated 2026-12-05
 
 Source: `lib/thesada-core/src/TlsClient.{h,cpp}`, `lib/thesada-core/src/tls_policy.h`,
 `lib/thesada-mod-cellular/src/Cellular.cpp` (`ModemSocket`, `ModemClient`,
@@ -877,7 +878,8 @@ stored clears nothing and does not reboot.
 The latch is serviced from the main loop on every tick, outside
 `MQTTClient::loop`, so it fires with the session down and on a build or
 config with MQTT disabled, where `cert.clear` arrives over the serial or
-HTTP shell.
+HTTP shell. The `net.http` wait services it on every pass too, so a fetch
+that holds the loop up to 60 s does not hold a due reboot.
 
 Shell `restart`, `fs.format --yes` and `identity.reset --yes` use the same
 latch (`MQTTClient::scheduleReboot`), so their reply publishes before the
@@ -892,10 +894,10 @@ How enforced: `test/test_reboot_latch` (delay, wrap, first deadline) under
 the 95% floor on `reboot_latch_policy.h`. The reply ordering itself runs
 only on hardware.
 
-Dated 2026-11-29
+Dated 2026-12-05
 
 Source: `lib/thesada-core/src/Shell.cpp` (`cmd_cert_clear`, `cmd_restart`,
-`cmd_format`, `cmd_identity_reset`), `lib/thesada-core/src/reboot_latch_policy.h`,
+`cmd_format`, `cmd_identity_reset`, `cmd_http`), `lib/thesada-core/src/reboot_latch_policy.h`,
 `lib/thesada-core/src/MQTTClient.cpp` (`scheduleCertReboot`, `scheduleReboot`,
 `serviceCertReboot`), `src/main.cpp::loop`.
 
@@ -1576,12 +1578,14 @@ configured pair's length only, then wipes the decoded bytes. It went
 through the library's `req->authenticate`, a `strcmp`. The 5-fail lockout
 made the timing channel impractical, but a reader of this title could
 assume both. `authenticate` no longer appears in the HTTP server module,
-and `scripts/check-route-auth.sh` fails on any new use.
+and `scripts/check-route-auth.sh` fails on any new use. The `Bearer` and
+`Basic` scheme names match in any case (`webAuthScheme`, RFC 9110).
 
 How enforced: `test/test_web_auth` (exact pair, length, a NUL inside the
-decoded bytes) under the 95% floor on `web_auth_policy.h`.
+decoded bytes, the scheme name in any case) under the 95% floor on
+`web_auth_policy.h`.
 
-Dated 2026-11-29
+Dated 2026-12-05
 
 Source: `lib/thesada-mod-httpserver/src/HttpServer.cpp` (`_validateToken`,
 `_checkAuth`), `lib/thesada-core/src/web_auth_policy.h`.
@@ -2553,8 +2557,20 @@ queue holds precisely the alerts that fire during connectivity trouble,
 so silent truncation corrupted the highest-value messages first. Same
 reject-over-truncate policy as the `fs.write`/`config.set` guards.
 
-Source: `lib/thesada-core/src/MQTTClient.cpp::enqueue`,
-`lib/thesada-core/src/MQTTClient.h::MQTTMessage`.
+A handoff to the cellular transport (`setCellularTransport(true)`) drops
+the queued readings, which are stale and refire on their next cycle, and
+keeps every entry whose topic ends in `/alert`, in order, packed from
+`_queueHead` with `_queueTail` and `_queueCount` set to what is left
+(`mqttQueueKeepAlerts`). Alerts do not refire, so dropping them lost the
+message the outage raised. How enforced: `test/test_mqtt_topic` covers the
+alert match, a ring that wraps and a queue with no alert, under a 95%
+floor on `mqtt_topic_policy.h`.
+
+Dated 2026-12-05
+
+Source: `lib/thesada-core/src/MQTTClient.cpp::enqueue`, `setCellularTransport`,
+`lib/thesada-core/src/MQTTClient.h::MQTTMessage`,
+`lib/thesada-core/src/mqtt_topic_policy.h::mqttQueueKeepAlerts`.
 
 ### A module's combined JSON is published whole or not at all
 
@@ -3022,7 +3038,11 @@ missing candidate and a snapshot without a broker all dial the live config.
 truncated, non-object, too deep or brokerless snapshot is LIVE.
 `snapshotGoodConfig()` checks `mqttSnapshotProven()` first, same test file.
 `mqttCriticalJsonOf()` there too: no password in the snapshot, a
-password-only change compares equal.
+password-only change compares equal. `mqttRollbackShould` reads a
+`mqtt_rb_cfg` marker that still holds a password in the current format,
+like the snapshot, so a legacy marker of the live config still rolls back.
+`mqttRollbackSessionDecide` reads the marker the same way, so a rollback whose
+persist failed still dials last-good for that session.
 
 When the fallback ends on a live config with no broker, `connect()` clears
 the cached broker and dials nothing in that call
@@ -3031,7 +3051,7 @@ the cached broker and dials nothing in that call
 broker. Later attempts follow `mqttShouldDial`. `mqttSessionEndpoint` is
 host-tested in `test/test_rollback_session`.
 
-Dated 2026-11-29
+Dated 2026-12-05
 
 Source: `lib/thesada-core/src/mqtt_rollback_policy.h::mqttRollbackShould`, `mqttSnapshotProven`,
 `mqttCriticalJsonOf`,
@@ -3283,13 +3303,21 @@ behaves exactly as it did. A present value that is not a known name parses to
 which the config layer would otherwise hand over as an absent key. An empty
 string is present too and closes the same way (`shell.mode_unrecognised
 value=""`), so a blank UI field cannot open the HTTP command, file and
-terminal routes. Only a missing `mode` key is `full`. `shell.ready` logs the
+terminal routes. Only a missing `mode` key is `full`. A `shell` section that
+is set but not an object (`"shell": "full"`) closes too, and an explicit
+`"shell": null` reads as absent. `shell.ready` logs the
 mode applied, not the raw value. A hardening request the firmware
 cannot read exactly must not silently serve the full surface. The mode is
 resolved on the main loop at first use and again from a `Config::onChange`
 hook on every config change (`shellModeOf`), and read by any task from an
 atomic, so `config.set shell.mode off` plus `config.reload` closes the
 serial, HTTP and inbound MQTT gates at once and logs `shell.mode_changed`.
+The serial console checks the mode before every byte, so the rest of a
+pasted block after the line that narrowed it is drained, never run. An open
+`/ws/serial` terminal is closed by `HttpServer::loop` once the mode no
+longer allows it (`web.ws_closed reason=shell_mode`). `broadcastLog` checks
+the mode on every line, so a mode narrowed inside a long wait sends no more
+log lines before the loop closes the socket.
 It was latched at first use, so the CLI stayed open until a reboot while the
 reply said saved. Opening the MQTT CLI from a closed mode needs the `cli/#`
 subscription, which the next reconnect or restart registers.
@@ -3314,14 +3342,14 @@ the `cli/#` subscription at both registration sites AND guards
 transport that reaches `Shell` must add its own gate here; the predicate list
 is the checklist.
 
-Dated 2026-11-29
+Dated 2026-12-05
 
 Source: `lib/thesada-core/src/shell_mode_policy.h`,
 `lib/thesada-core/src/Shell.cpp` (`mode`, `shellModeRefresh`, `begin`, `pumpConsole`),
 `lib/thesada-core/src/MQTTClient.cpp` (`cliInboundHandler`, `begin`,
 `reinitSubscriptions`),
-`lib/thesada-mod-httpserver/src/HttpServer.cpp` (`cmdHandler`, `_ws`,
-`fileHandler`, the `/api/file` DELETE route).
+`lib/thesada-mod-httpserver/src/HttpServer.cpp` (`cmdHandler`, `_ws`, `loop`,
+`fileHandler`, the `/api/file` DELETE route, `broadcastLog`).
 
 ### `cmd/config` is outside `shell.mode` and requires a verified broker
 
@@ -3518,7 +3546,11 @@ raises one `power_reserve_shutdown` alert at severity `crit` and asks for
 one `sensors.read`. 10 s after the MQTT link is up (at most 120 s without
 one) it flushes MQTT, disables and clears every PMU IRQ, so a held IRQ pin
 cannot power the chip back on, and writes REG 0x10 bit 0. VBUS back during
-that wait cancels it. While it waits the UPS poll and its sleep are held.
+that wait cancels it, and so does VBUS read back in after the flush, right
+before the power-off. While it waits the UPS poll and its sleep are held,
+and so is the `sleep.enabled` deep sleep. The alert also saves the UPS
+state as battery when the VBUS debounce has not flipped it yet, so the next
+boot with VBUS raises `power_restored`.
 
 UPS mode (`power.ups`, default off) decides in `ups_policy.h`. Disabled,
 the state is mains and no alert, sleep or modem change happens. Enabled,
@@ -3533,7 +3565,9 @@ the low cycle. One low cycle waits for an MQTT session (at most 240 s),
 publishes `sensors.read`, which every sensor module turns into a reading
 on its next loop, waits 15 s and calls `SleepManager::sleepNow`. That
 holds while a pending OTA image waits for its confirm, as `sleep.enabled`
-does, and the cycle tries again each loop. Its pre-sleep hook cuts DC3 and BLDO2 after the MQTT flush, and the next
+does, and the cycle tries again each loop. While the state is low the
+`sleep.enabled` timed sleep is held (`SleepManager::addHold`, which
+`sleepNow` ignores), so the low cycle owns the sleep. Its pre-sleep hook cuts DC3 and BLDO2 after the MQTT flush, and the next
 boot's `setModemRails` restores them. `sleep_s` is held to 60 s .. 1 day.
 
 Why: on 2026-11-08 the owb drained on battery, the AXP2101 shut down at
@@ -3546,16 +3580,18 @@ one event per transition over a whole outage, the alert severity per event, the 
 percent, disabled, the drained-boot restore, the cycle timing, the
 reserve constants in register range, the reserve step (the IRQ with VBUS
 in never powers off, one alert, the settle from link-up, the 120 s cap,
-VBUS back cancels) and the source bit names, under a 95% floor on
-`ups_policy.h`. The register writes, the IRQ poll, NVS, the sleep and the
+VBUS back cancels), the battery save on a reserve inside the debounce
+(`upsReserveOnBattery`) and the source bit names, under a 95% floor on
+`ups_policy.h`. `test/test_sleep_policy` covers the hold list
+(`sleepHoldAdd`, `sleepHeldByAny`). The register writes, the IRQ poll, NVS, the sleep and the
 power-off run only on hardware.
 
-Dated 2026-11-28
+Dated 2026-12-05
 
 Source: `lib/thesada-core/src/ups_policy.h`,
 `lib/thesada-mod-powermanager/src/UpsMode.cpp`,
 `lib/thesada-mod-powermanager/src/PowerManager.cpp`,
-`lib/thesada-core/src/SleepManager.cpp`.
+`lib/thesada-core/src/SleepManager.cpp` (`loop`, `addHold`, `heldByModule`).
 
 ---
 

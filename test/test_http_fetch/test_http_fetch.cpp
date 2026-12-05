@@ -200,6 +200,12 @@ void test_transfer_encoding_header_is_refused(void) {
   TEST_ASSERT_TRUE(httpHeaderFramed("transfer-encoding:chunked"));
   TEST_ASSERT_TRUE(httpHeaderFramed("TRANSFER-ENCODING:  gzip, chunked"));
   TEST_ASSERT_FALSE(httpHeaderFramed("Transfer-Encoding: identity"));
+  TEST_ASSERT_FALSE(httpHeaderFramed("Transfer-Encoding: Identity"));
+  TEST_ASSERT_FALSE(httpHeaderFramed("Transfer-Encoding: IDENTITY \t "));
+  TEST_ASSERT_FALSE(httpHeaderFramed("Transfer-Encoding:identity\t"));
+  TEST_ASSERT_TRUE(httpHeaderFramed("Transfer-Encoding: identityx"));
+  TEST_ASSERT_TRUE(httpHeaderFramed("Transfer-Encoding: identit"));
+  TEST_ASSERT_TRUE(httpHeaderFramed("Transfer-Encoding:   "));
   TEST_ASSERT_FALSE(httpHeaderFramed("Content-Length: 1024"));
   TEST_ASSERT_FALSE(httpHeaderFramed("Transfer-Encodings: chunked"));
   TEST_ASSERT_FALSE(httpHeaderFramed(""));

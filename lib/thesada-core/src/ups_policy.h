@@ -95,6 +95,15 @@ inline UpsEvent upsStep(const UpsConfig& c, UpsState& s, bool vbus, int pct) {
   return vbus ? UPS_EV_RESTORED : UPS_EV_ON_BATTERY;
 }
 
+// A reserve power-off on battery before the debounce flipped the state.
+// in: config, state (updated). out: true when it moved mains to battery and
+// needs saving. Disabled, battery and low stay as they are.
+inline bool upsReserveOnBattery(const UpsConfig& c, UpsState& s) {
+  if (!c.enabled || s.power != UPS_MAINS) return false;
+  s = UpsState{UPS_BATTERY, 0};
+  return true;
+}
+
 enum UpsCycleAction : uint8_t {
   UPS_CYC_WAIT,   // keep running
   UPS_CYC_READ,   // ask every sensor for one reading now

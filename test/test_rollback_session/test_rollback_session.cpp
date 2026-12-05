@@ -37,6 +37,25 @@ void test_rollback_session_survives_a_no_heap_parse(void) {
   TEST_ASSERT_EQUAL_INT(MQTT_LG_LIVE, mqttRollbackSessionDecide(true, BAD, BAD, "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]", lg));
 }
 
+// A marker written before the password left it still names the live config.
+void test_rollback_session_reads_a_legacy_marker(void) {
+  JsonDocument m;
+  m["broker"] = "bad.invalid";
+  m["port"] = 8884;
+  m["user"] = "u";
+  m["password"] = "p";
+  char cur[384];
+  TEST_ASSERT_TRUE(mqttCriticalJsonOf(m.as<JsonVariantConst>(), cur, sizeof(cur)) > 0);
+  std::string legacy;
+  serializeJson(m, legacy);
+  JsonDocument lg;
+  TEST_ASSERT_EQUAL_INT(MQTT_LG_DIAL, mqttRollbackSessionDecide(true, legacy.c_str(), cur, GOOD, lg));
+  m["broker"] = "other.invalid";
+  legacy.clear();
+  serializeJson(m, legacy);
+  TEST_ASSERT_EQUAL_INT(MQTT_LG_LIVE, mqttRollbackSessionDecide(true, legacy.c_str(), cur, GOOD, lg));
+}
+
 // The session endpoint: a set host replaces it. A fallback that ended on a live
 // config with no broker clears it and dials nothing, so live creds never reach
 // the last-good broker. A plain live session keeps what begin() set.
@@ -63,6 +82,7 @@ void test_endpoint_overlong_host_clears(void) {
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_rollback_session_survives_a_no_heap_parse);
+  RUN_TEST(test_rollback_session_reads_a_legacy_marker);
   RUN_TEST(test_session_endpoint_clears_when_fallback_ends_without_broker);
   RUN_TEST(test_endpoint_overlong_host_clears);
   return UNITY_END();

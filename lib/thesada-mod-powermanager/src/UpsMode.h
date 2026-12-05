@@ -16,6 +16,10 @@ public:
   // in: none. out: none. May not return (deep sleep).
   static void loop();
 
+  // Record battery in NVS before a reserve power-off, so the next boot with
+  // VBUS raises power_restored. in: none. out: none. No-op with UPS off.
+  static void persistBattery();
+
   // in: none. out: "off", "mains", "battery" or "low".
   static const char* stateName();
 };

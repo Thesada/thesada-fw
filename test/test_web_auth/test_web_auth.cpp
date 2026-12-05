@@ -161,8 +161,35 @@ void test_accepted_body_is_no_guess_at_completion(void) {
   TEST_ASSERT_TRUE(webAuthCountsAsGuess(false, true, true, /*chunk0Accepted=*/false));
 }
 
+// The scheme name matches in any case, the credential starts past it.
+void test_auth_scheme_is_case_insensitive(void) {
+  const char* rest = nullptr;
+  TEST_ASSERT_EQUAL(WEB_AUTH_BEARER, webAuthScheme("Bearer tok", &rest));
+  TEST_ASSERT_EQUAL_STRING("tok", rest);
+  TEST_ASSERT_EQUAL(WEB_AUTH_BEARER, webAuthScheme("bearer tok", &rest));
+  TEST_ASSERT_EQUAL(WEB_AUTH_BEARER, webAuthScheme("BEARER tok", nullptr));
+  TEST_ASSERT_EQUAL(WEB_AUTH_BASIC, webAuthScheme("Basic dTpw", &rest));
+  TEST_ASSERT_EQUAL_STRING("dTpw", rest);
+  TEST_ASSERT_EQUAL(WEB_AUTH_BASIC, webAuthScheme("bAsIc dTpw", &rest));
+  TEST_ASSERT_EQUAL(WEB_AUTH_BASIC, webAuthScheme("Basic x", nullptr));
+}
+
+// Negative control: no separator, another scheme or nothing is no scheme.
+void test_auth_scheme_refuses_others(void) {
+  const char* rest = "stale";
+  TEST_ASSERT_EQUAL(WEB_AUTH_NONE, webAuthScheme("Bearertok", &rest));
+  TEST_ASSERT_NULL(rest);
+  TEST_ASSERT_EQUAL(WEB_AUTH_NONE, webAuthScheme("Digest x", &rest));
+  TEST_ASSERT_EQUAL(WEB_AUTH_NONE, webAuthScheme("", &rest));
+  TEST_ASSERT_EQUAL(WEB_AUTH_NONE, webAuthScheme(nullptr, &rest));
+  TEST_ASSERT_EQUAL(WEB_AUTH_NONE, webAuthScheme(nullptr, nullptr));
+  TEST_ASSERT_NULL(rest);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_auth_scheme_is_case_insensitive);
+  RUN_TEST(test_auth_scheme_refuses_others);
   RUN_TEST(test_shipped_default_is_default);
   RUN_TEST(test_empty_and_null_are_default);
   RUN_TEST(test_real_password_is_not_default);

@@ -183,8 +183,30 @@ void test_old_snapshot_of_another_broker_still_rolls_back(void) {
   TEST_ASSERT_TRUE(mqttRollbackShould(OLD, true, BADC, BADC));
 }
 
+// A failing-candidate marker written before the password left the set still
+// holds it. Equal broker, port and user to the live config, it is the config
+// that failed, so it rolls back.
+void test_legacy_marker_with_password_still_rolls_back(void) {
+  static const char* LG = "{\"broker\":\"mqtt.thesada.app\",\"port\":8884,\"user\":\"u\"}";
+  static const char* RB =
+      "{\"broker\":\"bad.invalid\",\"port\":8884,\"user\":\"u\",\"password\":\"p\"}";
+  static const char* CUR = "{\"broker\":\"bad.invalid\",\"port\":8884,\"user\":\"u\"}";
+  TEST_ASSERT_TRUE(mqttRollbackShould(LG, true, RB, CUR));
+}
+
+// Negative control: a legacy marker of another broker is not the live config.
+void test_legacy_marker_of_another_broker_does_not_roll_back(void) {
+  static const char* LG = "{\"broker\":\"mqtt.thesada.app\",\"port\":8884,\"user\":\"u\"}";
+  static const char* RB =
+      "{\"broker\":\"old.invalid\",\"port\":8884,\"user\":\"u\",\"password\":\"p\"}";
+  static const char* CUR = "{\"broker\":\"bad.invalid\",\"port\":8884,\"user\":\"u\"}";
+  TEST_ASSERT_FALSE(mqttRollbackShould(LG, true, RB, CUR));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_legacy_marker_with_password_still_rolls_back);
+  RUN_TEST(test_legacy_marker_of_another_broker_does_not_roll_back);
   RUN_TEST(test_no_broker_and_no_snapshot_does_not_dial);
   RUN_TEST(test_no_broker_with_snapshot_still_dials_for_the_rollback);
   RUN_TEST(test_last_good_needs_the_snapshot_not_only_the_marker);
