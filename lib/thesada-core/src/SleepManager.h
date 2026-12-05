@@ -6,6 +6,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include "sleep_policy.h"
 
 // Stored in RTC slow memory - survives deep sleep but not power cycle.
 struct RtcData {
@@ -49,9 +50,14 @@ public:
   // in: fn or nullptr. out: none.
   static void onBeforeSleep(void (*fn)());
 
+  // Keep the timed sleep (loop) off while fn returns true. sleepNow ignores it.
+  // in: hook. out: false when nullptr or SLEEP_HOLDS_MAX hooks are already listed.
+  static bool addHold(SleepHoldFn fn);
+
 private:
   static void gracefulShutdown();
   static bool heldForOta();
+  static bool heldByModule();
 
   static bool     _enabled;
   static bool     _shuttingDown;
@@ -59,4 +65,6 @@ private:
   static uint32_t _wakeStart;   // millis() at begin
   static uint32_t _wakeSpanMs;  // awake window, wake_s capped (sleep_policy.h)
   static void   (*_beforeSleep)();
+  static SleepHoldFn _holds[SLEEP_HOLDS_MAX];
+  static size_t      _holdCount;
 };

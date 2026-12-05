@@ -295,12 +295,11 @@ void MQTTClient::setCellularTransport(bool active) {
   if (active && _queueCount > 0) {
     // Samples buffered during the WiFi outage are stale, and replaying
     // them all at once would crowd the first seconds on the modem link.
-    // Sensors are level-triggered and refire on their next cycle.
-    Log::kvf(TAG, "mqtt.queue_dropped reason=cellular_handoff count=%d", (int)_queueCount);
-    for (uint8_t i = 0; i < MQTT_QUEUE_SIZE; ++i) _queue[i].valid = false;
-    _queueHead  = 0;
-    _queueTail  = 0;
-    _queueCount = 0;
+    // Sensors are level-triggered and refire, alerts do not, so they stay.
+    const unsigned dropped =
+        mqttQueueKeepAlerts(_queue, MQTT_QUEUE_SIZE, _queueHead, _queueTail, _queueCount);
+    Log::kvf(TAG, "mqtt.queue_dropped reason=cellular_handoff count=%u kept=%u", dropped,
+             (unsigned)_queueCount);
   }
   Log::kvf(TAG, "mqtt.cellular_transport active=%d", active ? 1 : 0);
   // Reconnect on the right transport at the next loop, not after backoff.

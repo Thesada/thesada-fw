@@ -130,6 +130,9 @@ void UpsMode::begin() {
     return;
   }
   _state.power = saved;
+  if (!SleepManager::addHold([]() { return _state.power == UPS_LOW; })) {
+    Log::error(TAG, "power.sleep_hold_failed reason=ups_low");
+  }
 #ifdef ENABLE_CELLULAR
   SleepManager::onBeforeSleep(modemOffForSleep);
 #endif
@@ -149,6 +152,12 @@ void UpsMode::loop() {
     onEvent(upsStep(_cfg, _state, PowerManager::vbusPresent(), pct), from, pct, now);
   }
   if (_state.power == UPS_LOW) runCycle(now);
+}
+
+void UpsMode::persistBattery() {
+  if (!upsReserveOnBattery(_cfg, _state)) return;
+  Log::kvfw(TAG, "power.state_change from=mains to=battery reason=reserve_reached");
+  saveState();
 }
 
 const char* UpsMode::stateName() {
