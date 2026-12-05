@@ -30,6 +30,7 @@ Full documentation: [thesada.io/firmware](https://thesada.io/firmware/)
 - ADS1115 RMS current. 30 samples across two 60 Hz cycles, reported in amps and watts for the SCT-013-030 clamp. This is the pump-is-running signal.
 - Celsius or Fahrenheit, and the choice follows through to MQTT, the dashboard and Home Assistant.
 - AXP2101 battery and solar charging: voltage, percent, charge state, configurable charge current and cutoff.
+- UPS mode (`power.ups`, off by default): alerts when USB-C power goes and comes back, and below a battery threshold reads, publishes and deep sleeps with the modem off.
 - Deep sleep, with boot count and last OTA check surviving in RTC memory.
 
 **Data**
@@ -78,8 +79,11 @@ Honest list. Some of these are on the way out, some have been sitting there a wh
 - **No firmware signing.** The SHA256 check proves the download arrived intact, not that it came from me. Anyone who controls the manifest origin can push a build. Secure boot is off.
 - **The cellular reconnect path is hairy.** Roughly 1500 lines of state machine, and LTE and GNSS have to time-share one radio, so the recovery layers stack up: soft reset, re-register, then a power cycle. It works, and I do not love reading it. PRs welcome.
 - **Some payloads truncate silently at 256 bytes.** A few buffers just stop copying and nothing says so. On the list.
-- **Rollback is enabled but the app never marks itself valid.** Whether the Arduino core does it for us is unverified. Until someone checks, the first self-reboot after an update is a small question mark.
+- **Rollback covers OTA images only.** A new OTA image is confirmed on its first MQTT session or after five minutes up, and a crash loop switches back to the other slot. A USB-flashed image is not pending, so the bootloader never rolls it back, and a unit with no good image in the other slot has no OTA-side recovery, only a serial reflash.
 - **Telegram delivery failures are log-only.** If the bot token gets rotated out from under it, the node keeps thinking it sent the alert.
+- **UPS mode needs 5 V on USB-C.** On the T-SIM7080G the solar plug charges the cell through its own charger, which the PMU never sees. A board fed that way always reads as on battery, so UPS mode cannot tell mains from battery.
+- **The 10 % cell reserve powers off any PMU board on battery, UPS mode or not.** It then stays off until a power-on source fires. VBUS insert is one only if the chip's OTP enables it, so a remote board may need someone to press PWR. A board with no VBUS that is switched on below 10 % can power off again after one alert.
+- **An image pushed over HTTP to a board in the UPS low cycle may not boot.** Nothing holds the low-cycle sleep for an upload, so the sleep can cut the upload or beat the restart after it, and a deep-sleep wake boots the old slot again. Restart the board from the shell after the upload, or push while it is on mains. A pulled update runs on the main loop, so the sleep cannot cut it.
 - **No well pump install yet.** Current sensing is the same mechanism either way and the boiler node has been running on it for a season, but the pump case is a build I have not finished writing up.
 
 Deeper per-subsystem writeups, including the detection and recovery paths for each failure: [docs/failure-modes/](docs/failure-modes/).
@@ -233,7 +237,14 @@ what counts as establishing an invariant.
 
 SPDX-License-Identifier: GPL-3.0-only
 
-## Related
+## Part of Thesada
 
-- [thesada-doc](https://github.com/Thesada/thesada-doc) - documentation site source
-- [thesada.io](https://thesada.io) - project site and docs
+Thesada is one product in three open parts. [thesada.io](https://thesada.io) shows how they fit
+together, with the docs for each.
+
+| Part | Repository | Licence |
+|---|---|---|
+| Hardware: the base carrier board and the printed node case | [Thesada/thesada-hw](https://github.com/Thesada/thesada-hw) | CERN-OHL-P-2.0 |
+| Firmware: the ESP32 nodes that measure and alert | **this repo** | GPL-3.0 |
+| Web app: stores readings, sends alerts, manages devices | [Thesada/thesada-app](https://github.com/Thesada/thesada-app) | AGPL-3.0 |
+| Docs | [thesada.io](https://thesada.io), source in [Thesada/thesada-doc](https://github.com/Thesada/thesada-doc) | CC BY-NC-SA 4.0 |

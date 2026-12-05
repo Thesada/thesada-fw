@@ -48,3 +48,25 @@ struct CellFailStreaks {
   void    ok(uint8_t slot) { if (slot < N) n[slot] = 0; }
   uint8_t streak(uint8_t slot) const { return slot < N ? n[slot] : 0; }
 };
+
+// TlsClient retries a refused send every 2 ms for up to 10 s, so one stalled
+// send is many short writes. Each short write within the window counts once.
+static const uint32_t CELL_SEND_STALL_MS = 12000;
+
+// A short write counts as a send failure only when no counted one is pending on
+// its slot. A send that lands or a fresh socket clears it, so does the window.
+template <uint8_t N>
+struct CellSendStall {
+  bool     held[N] = {};
+  uint32_t at[N]   = {};
+
+  // in: slot, now. out: true when this short write is a new send failure.
+  bool count(uint8_t slot, uint32_t nowMs) {
+    if (slot >= N) return false;
+    if (held[slot] && nowMs - at[slot] < CELL_SEND_STALL_MS) return false;
+    held[slot] = true;
+    at[slot]   = nowMs;
+    return true;
+  }
+  void clear(uint8_t slot) { if (slot < N) held[slot] = false; }
+};

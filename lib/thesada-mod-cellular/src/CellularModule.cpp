@@ -68,7 +68,7 @@ uint8_t               CellularModule::_ntpIdx          = 0;
 void CellularModule::begin() {
   Shell::registerCommand("cell.at",
     "Send raw AT command (cell.at <cmd>; e.g. cell.at +CSQ, cell.at +COPS=?)",
-    [](int argc, char** argv, ShellOutput out) {
+    [](int argc, char** argv, const ShellOutput& out) {
       if (argc < 2) { out("usage: cell.at <command-without-AT-prefix>"); return; }
       String cmd(argv[1]);  // restFrom 1: the AT command as typed
       uint32_t timeout = 5000;
@@ -79,7 +79,7 @@ void CellularModule::begin() {
 
   Shell::registerCommand("cell.reset",
     "Hardware-reset modem (DC3+BLDO2 cycle + PWRKEY) and re-walk bring-up",
-    [](int argc, char** argv, ShellOutput out) {
+    [](int argc, char** argv, const ShellOutput& out) {
       out("Hardware-resetting modem; re-registration will follow on next loop");
       bool ok = Cellular::hardReset();
       out(ok ? "Modem back after hardware reset" : "Modem hardware-reset timeout");
@@ -326,7 +326,7 @@ void CellularModule::subscribeEvents() {}
 //
 // In:  out - shell output sink
 // Out: one-line state summary
-void CellularModule::status(ShellOutput out) {
+void CellularModule::status(const ShellOutput& out) {
   const char* s =
     _state == State::STANDBY    ? "standby"    :
     _state == State::ACTIVATING ? "activating" :

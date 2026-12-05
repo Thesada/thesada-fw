@@ -221,16 +221,31 @@ void SDModule::logEvent(const char* sensor, const char* json) {
 
   static uint32_t lastWarnMs = 0;
   static bool warned = false;
-  // Count what the file grew by after close, not what printf buffered.
+  static uint32_t rowsSince = 0;
+  // One open per row. The real write is in close(), so the file size is read
+  // back every SD_LOG_VERIFY_ROWS rows, and at once after a short write call.
   String row = String(ts) + "," + sensor + "," + json + "\n";
   size_t written = 0;
-  Shell::writeChecked(fs(), _logPath.c_str(), true, (const uint8_t*)row.c_str(), row.length(), &written);
+  File f = fs()->open(_logPath.c_str(), FILE_APPEND);
+  if (f) {
+    written = f.write((const uint8_t*)row.c_str(), row.length());
+    f.close();
+  }
+  const uint32_t want = _logBytes + rowSize;
   _logBytes += written;
-  if (written != rowSize && (!warned || millis() - lastWarnMs >= 60000UL)) {
+  if (!sdLogVerifyNow(&rowsSince, written == rowSize)) return;
+  File chk = fs()->open(_logPath.c_str(), FILE_READ);
+  const uint32_t onDisk = chk ? (uint32_t)chk.size() : 0;
+  if (chk) {
+    chk.close();
+    if (onDisk == want) return;
+    _logBytes = onDisk;
+  }
+  if (!warned || millis() - lastWarnMs >= 60000UL) {
     warned = true;
     lastWarnMs = millis();
-    Log::kvfw("SD", "sd.log_write_failed path=%s wrote=%u want=%u",
-              _logPath.c_str(), (unsigned)written, (unsigned)rowSize);
+    Log::kvfw("SD", "sd.log_write_failed path=%s on_disk=%u want=%u",
+              _logPath.c_str(), (unsigned)onDisk, (unsigned)want);
   }
 }
 
@@ -256,7 +271,7 @@ void SDModule::subscribeEvents() {
 }
 
 // Report SD card module status
-void SDModule::status(ShellOutput out) {
+void SDModule::status(const ShellOutput& out) {
   uint64_t total = _spiMode ? SD.totalBytes() : SD_MMC.totalBytes();
   char line[64];
   if (_mounted && total > 0) {
@@ -269,7 +284,7 @@ void SDModule::status(ShellOutput out) {
 }
 
 // Run SD card self-test
-void SDModule::selftest(ShellOutput out) {
+void SDModule::selftest(const ShellOutput& out) {
   if (_mounted) {
     out("[PASS] SD card mounted");
   } else {

@@ -132,6 +132,35 @@ void test_success_is_never_a_guess(void) {
   TEST_ASSERT_FALSE(webAuthCountsAsGuess(true, true, true));
 }
 
+// --- webAuthBasicEq ---------------------------------------------------------
+
+// The decoded user:pass matches only the exact pair.
+void test_basic_eq_matches_the_exact_pair(void) {
+  TEST_ASSERT_TRUE(webAuthBasicEq("admin:s3cret", 12, "admin", "s3cret"));
+  TEST_ASSERT_FALSE(webAuthBasicEq("admin:s3cres", 12, "admin", "s3cret"));
+  TEST_ASSERT_FALSE(webAuthBasicEq("admin:s3cre", 11, "admin", "s3cret"));
+  TEST_ASSERT_FALSE(webAuthBasicEq("admin:s3cret!", 13, "admin", "s3cret"));
+  TEST_ASSERT_FALSE(webAuthBasicEq("admi:ns3cret", 12, "admin", "s3cret"));
+  TEST_ASSERT_FALSE(webAuthBasicEq("admin;s3cret", 12, "admin", "s3cret"));
+  TEST_ASSERT_TRUE(webAuthBasicEq("a:b:c", 5, "a", "b:c"));
+}
+
+// A NUL inside the decoded bytes never shortens the compare.
+void test_basic_eq_counts_every_decoded_byte(void) {
+  const char got[] = {'a', 'd', 'm', 'i', 'n', ':', 'p', '\0', 'x'};
+  TEST_ASSERT_FALSE(webAuthBasicEq(got, sizeof(got), "admin", "p"));
+  TEST_ASSERT_FALSE(webAuthBasicEq(nullptr, 0, "admin", "p"));
+  TEST_ASSERT_FALSE(webAuthBasicEq("x", 1, nullptr, "p"));
+}
+
+// --- a body whose chunk 0 was accepted ----------------------------------------
+
+// A token that expires during the upload is refused at completion but is no guess.
+void test_accepted_body_is_no_guess_at_completion(void) {
+  TEST_ASSERT_FALSE(webAuthCountsAsGuess(false, true, true, /*chunk0Accepted=*/true));
+  TEST_ASSERT_TRUE(webAuthCountsAsGuess(false, true, true, /*chunk0Accepted=*/false));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_shipped_default_is_default);
@@ -154,5 +183,8 @@ int main(int, char**) {
   RUN_TEST(test_policy_refusal_is_not_a_guess);
   RUN_TEST(test_anonymous_request_is_not_a_guess);
   RUN_TEST(test_success_is_never_a_guess);
+  RUN_TEST(test_basic_eq_matches_the_exact_pair);
+  RUN_TEST(test_basic_eq_counts_every_decoded_byte);
+  RUN_TEST(test_accepted_body_is_no_guess_at_completion);
   return UNITY_END();
 }

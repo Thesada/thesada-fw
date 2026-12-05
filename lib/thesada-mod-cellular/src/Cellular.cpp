@@ -344,21 +344,21 @@ static uint32_t           s_lastHealthMs   = 0;
 // Registration + bearer verdict of the last probe; false during recovery.
 static bool               s_linkUp         = false;
 
-// TinyGSM waitResponse blocks the task for the full timeout without
-// feeding the task watchdog. This wrapper splits any long wait into
-// 1.5 s chunks with esp_task_wdt_reset() between, so SIM7080 commands
-// that legitimately need 10-30 s (CNACT, CFUN, registration) do
-// not trip TWDT on slow cycles. Returns the same codes as waitResponse:
-// 1 on OK match, >1 on alternate matches, 0 on timeout.
-template <typename... Args>
-static int waitChunked(uint32_t totalMs, Args... args) {
+// Waits up to totalMs for the final OK or error line, feeding the task
+// watchdog. It reads whole lines itself: TinyGSM's waitResponse drops a
+// partial line at each timeout, so a reply split across two slices was lost.
+// Socket URCs go to their socket. out: 1 OK, 2 error, 0 timeout.
+static int waitChunked(uint32_t totalMs) {
+  CellLine<128> line;
   const uint32_t t0 = millis();
-  int res = 0;
   while (msWithin(millis(), t0, totalMs)) {
-    uint32_t left  = totalMs - (millis() - t0);
-    uint32_t chunk = left > 1500 ? 1500 : left;
-    res = modem.waitResponse(chunk, args...);
-    if (res != 0) return res;
+    while (Serial1.available()) {
+      if (!line.feed((char)Serial1.read())) continue;
+      const int code = cellFinalCode(line.buf);
+      if (code != 0) return code;
+      noteSocketUrc(line.buf);
+    }
+    delay(10);
     esp_task_wdt_reset();
   }
   return 0;
@@ -368,6 +368,8 @@ static int waitChunked(uint32_t totalMs, Args... args) {
 // Either streak at 3 recycles the bearer, at 6 power-cycles the modem.
 static CellFailStreaks<Cellular::TCP_SLOTS> s_openFails;
 static CellFailStreaks<Cellular::TCP_SLOTS> s_sendFails;
+// One stalled send retried by TlsClient counts once, not once per retry.
+static CellSendStall<Cellular::TCP_SLOTS> s_sendStall;
 
 // The task that runs activation and the probe, and a step queued off it.
 static TaskHandle_t         s_driverTask = nullptr;
@@ -407,10 +409,12 @@ static void socketRecover(CellFailStreaks<Cellular::TCP_SLOTS>& streaks, uint8_t
             step == CELL_RECOVER_RESET ? "hard_reset" : "bearer_recycle");
 }
 
-static void socketOpenOk(uint8_t slot)     { s_openFails.ok(slot); }
+static void socketOpenOk(uint8_t slot)     { s_openFails.ok(slot); s_sendStall.clear(slot); }
 static void socketOpenFailed(uint8_t slot) { socketRecover(s_openFails, slot, "open"); }
-static void socketSendOk(uint8_t slot)     { s_sendFails.ok(slot); }
-static void socketSendFailed(uint8_t slot) { socketRecover(s_sendFails, slot, "send"); }
+static void socketSendOk(uint8_t slot)     { s_sendFails.ok(slot); s_sendStall.clear(slot); }
+static void socketSendFailed(uint8_t slot) {
+  if (s_sendStall.count(slot, millis())) socketRecover(s_sendFails, slot, "send");
+}
 
 // Hardware-reset the modem by dropping DC3 for 200 ms via the PMU,
 // then re-pulsing PWRKEY and waiting for AT. Replaces the previous
@@ -1289,6 +1293,12 @@ bool Cellular::httpsGet(const char* host, const char* path, uint16_t port,
             }
             if (strncasecmp(lineBuf, "content-length:", 15) == 0) {
               contentLen = atoi(lineBuf + 15);
+            }
+            // Chunk framing would reach the body callback and fail the SHA or the parse.
+            if (httpHeaderFramed(lineBuf)) {
+              Log::kvfe(TAG, "cellular.https_get_failed reason=transfer_encoding status=%d", status);
+              client.stop();
+              return false;
             }
           }
           lineLen = 0;

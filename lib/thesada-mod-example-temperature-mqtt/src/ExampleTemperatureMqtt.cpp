@@ -88,7 +88,7 @@ void ExampleTemperatureMqtt::readAndPublish() {
 
 // One line for `module.status`.
 // in: out sink. out: "name=<n> last_c=<c>".
-void ExampleTemperatureMqtt::status(ShellOutput out) {
+void ExampleTemperatureMqtt::status(const ShellOutput& out) {
   char line[64];
   snprintf(line, sizeof(line), "name=%s last_c=%.2f", _name, _lastC);
   out(line);

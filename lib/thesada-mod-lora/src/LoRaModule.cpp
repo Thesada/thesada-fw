@@ -73,25 +73,25 @@ void LoRaModule::begin() {
 
   Shell::registerCommand("lora.send",
     "Transmit a text packet (lora.send <text>)",
-    [this](int argc, char** argv, ShellOutput out) {
+    [this](int argc, char** argv, const ShellOutput& out) {
       if (argc < 2) { out("usage: lora.send <text>"); return; }
       out(transmit(argv[1]) ? "TX_DONE" : "TX failed/timeout");
     }, 1);
 
   Shell::registerCommand("lora.status",
     "Radio config + last RX stats",
-    [this](int, char**, ShellOutput out) { status(out); });
+    [this](int, char**, const ShellOutput& out) { status(out); });
 
   Shell::registerCommand("lora.listen",
     "Toggle continuous RX (lora.listen on|off)",
-    [this](int argc, char** argv, ShellOutput out) {
+    [this](int argc, char** argv, const ShellOutput& out) {
       if (argc >= 2) setListening(strcmp(argv[1], "on") == 0);
       out(_listening ? "listening" : "idle");
     });
 
   Shell::registerCommand("lora.rssi",
     "Instantaneous RSSI in dBm (band noise floor / activity)",
-    [this](int, char**, ShellOutput out) {
+    [this](int, char**, const ShellOutput& out) {
       if (!_ok) { out("radio not initialized"); return; }
       char line[32];
       snprintf(line, sizeof(line), "rssi=%.1f dBm", _radio.instantRssi());
@@ -266,7 +266,7 @@ void LoRaModule::publishRx(const LoRaRx& rx) {
            (int)text.length(), rx.rssi, rx.snr);
 }
 
-void LoRaModule::status(ShellOutput out) {
+void LoRaModule::status(const ShellOutput& out) {
   if (!_ok) { out("  radio not initialized"); return; }
   char line[160];
   snprintf(line, sizeof(line),

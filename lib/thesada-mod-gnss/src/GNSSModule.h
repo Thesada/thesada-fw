@@ -31,7 +31,7 @@ public:
   void loop() override;
   const char* name() override { return "GNSS"; }
   const char* configKey() override { return "gnss"; }
-  void status(ShellOutput out) override;
+  void status(const ShellOutput& out) override;
 
 private:
   uint32_t _intervalMs    = 30000;

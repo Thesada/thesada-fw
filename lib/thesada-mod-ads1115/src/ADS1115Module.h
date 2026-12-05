@@ -46,11 +46,11 @@ public:
   void        loop()  override;
   const char* name()  override { return "ADS1115"; }
   const char* configKey() override { return "ads1115"; }
-  void        status(ShellOutput out) override;
+  void        status(const ShellOutput& out) override;
 
   // One-shot read for the SensorRegistry callback. Prints one line per
   // configured channel with the RMS current reading.
-  void        sensorRead(ShellOutput out);
+  void        sensorRead(const ShellOutput& out);
 
 private:
   void        addDevice(uint8_t address, JsonArray channels);

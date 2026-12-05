@@ -194,6 +194,35 @@ void test_tls_reconnect_held_by_pin(void) {
   TEST_ASSERT_FALSE(tlsReconnectHeld(0, 5000, 1000, 500));
 }
 
+// A Transfer-Encoding other than identity is framing the cellular reader cannot strip.
+void test_transfer_encoding_header_is_refused(void) {
+  TEST_ASSERT_TRUE(httpHeaderFramed("Transfer-Encoding: chunked"));
+  TEST_ASSERT_TRUE(httpHeaderFramed("transfer-encoding:chunked"));
+  TEST_ASSERT_TRUE(httpHeaderFramed("TRANSFER-ENCODING:  gzip, chunked"));
+  TEST_ASSERT_FALSE(httpHeaderFramed("Transfer-Encoding: identity"));
+  TEST_ASSERT_FALSE(httpHeaderFramed("Content-Length: 1024"));
+  TEST_ASSERT_FALSE(httpHeaderFramed("Transfer-Encodings: chunked"));
+  TEST_ASSERT_FALSE(httpHeaderFramed(""));
+  TEST_ASSERT_FALSE(httpHeaderFramed(nullptr));
+}
+
+// A claim held by a heap job frees the slot when whoever owns the job deletes it.
+struct ClaimJob {
+  explicit ClaimJob(std::atomic<uint32_t>& b) : claim(b) {}
+  HttpSlotClaim claim;
+};
+void test_claim_in_a_job_lives_as_long_as_the_job(void) {
+  std::atomic<uint32_t> busy{0};
+  ClaimJob* first = new ClaimJob(busy);
+  TEST_ASSERT_TRUE(first->claim.held());
+  ClaimJob* second = new ClaimJob(busy);
+  TEST_ASSERT_FALSE(second->claim.held());
+  delete second;
+  TEST_ASSERT_EQUAL_UINT32(1, busy.load());
+  delete first;
+  TEST_ASSERT_EQUAL_UINT32(0, busy.load());
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_keep_counts_every_byte_and_stops_copying_at_the_cap);
@@ -214,5 +243,7 @@ int main(int, char**) {
   RUN_TEST(test_tls_hold_ends_after_its_span);
   RUN_TEST(test_tls_yield_plan);
   RUN_TEST(test_tls_reconnect_held_by_pin);
+  RUN_TEST(test_transfer_encoding_header_is_refused);
+  RUN_TEST(test_claim_in_a_job_lives_as_long_as_the_job);
   return UNITY_END();
 }

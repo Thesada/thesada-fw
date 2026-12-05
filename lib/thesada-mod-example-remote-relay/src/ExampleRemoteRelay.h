@@ -14,7 +14,7 @@ public:
   void loop() override {}
   const char* name() override { return "ExampleRemoteRelay"; }
   const char* configKey() override { return "example_remote_relay"; }
-  void status(ShellOutput out) override;
+  void status(const ShellOutput& out) override;
 
 private:
   void set(bool on);

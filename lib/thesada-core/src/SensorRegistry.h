@@ -10,7 +10,7 @@
 
 // Read callback signature: receives the caller-supplied shell output sink
 // and the opaque ctx pointer the module registered with.
-using SensorReadFn = void (*)(ShellOutput out, void* ctx);
+using SensorReadFn = void (*)(const ShellOutput& out, void* ctx);
 
 struct SensorEntry {
   const char* name;
@@ -39,8 +39,8 @@ public:
 
   // Iterate all registered entries in registration order.
   // in: callback(entry, out). out: none.
-  static void forEach(void (*visit)(const SensorEntry& e, ShellOutput out),
-                      ShellOutput out);
+  static void forEach(void (*visit)(const SensorEntry& e, const ShellOutput& out),
+                      const ShellOutput& out);
 
   static int count();
 

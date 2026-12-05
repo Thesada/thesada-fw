@@ -13,8 +13,8 @@ public:
   void loop() override;
   const char* name() override { return "BatteryModule"; }
   const char* configKey() override { return "battery"; }
-  void status(ShellOutput out) override;
-  void selftest(ShellOutput out) override;
+  void status(const ShellOutput& out) override;
+  void selftest(const ShellOutput& out) override;
 
 private:
   void readAndPublish();

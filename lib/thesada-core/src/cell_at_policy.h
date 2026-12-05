@@ -105,3 +105,12 @@ inline bool cellDnsgipIp(const char* line, char* out, size_t outLen) {
   out[n] = '\0';
   return true;
 }
+
+// in: one modem line. out: 1 for OK, 2 for ERROR or a +CME / +CMS error, 0 else.
+inline int cellFinalCode(const char* line) {
+  if (!line) return 0;
+  if (strcmp(line, "OK") == 0) return 1;
+  if (strcmp(line, "ERROR") == 0) return 2;
+  if (strncmp(line, "+CME ERROR", 10) == 0 || strncmp(line, "+CMS ERROR", 10) == 0) return 2;
+  return 0;
+}

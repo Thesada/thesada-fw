@@ -33,11 +33,11 @@ public:
   void loop() override;
   const char* name() override { return "TemperatureModule"; }
   const char* configKey() override { return "temperature"; }
-  void status(ShellOutput out) override;
+  void status(const ShellOutput& out) override;
 
   // One-shot read for the SensorRegistry callback. Writes one line per
   // discovered probe: `<name>: <temp> C|F`.
-  void sensorRead(ShellOutput out);
+  void sensorRead(const ShellOutput& out);
 
 private:
   void        addBus(uint8_t pin);
@@ -48,7 +48,7 @@ private:
   void        addressToStr(DeviceAddress addr, char* out);
 
   // temp.discover [--prune] shell handler: re-search bus live, no reboot.
-  void   discoverCmd(int argc, char** argv, ShellOutput out);
+  void   discoverCmd(int argc, char** argv, const ShellOutput& out);
   // Drop list+config entries that no longer respond. Returns count removed.
   size_t pruneSensors();
   void   removeSensorsFromConfig(const std::vector<std::string>& addrs);

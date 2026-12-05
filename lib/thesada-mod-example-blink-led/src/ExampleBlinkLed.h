@@ -13,7 +13,7 @@ public:
   void loop() override;
   const char* name() override { return "ExampleBlinkLed"; }
   const char* configKey() override { return "example_blink_led"; }
-  void status(ShellOutput out) override;
+  void status(const ShellOutput& out) override;
 
 private:
   uint32_t _intervalMs = 500;

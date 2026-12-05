@@ -143,6 +143,26 @@ void test_only_dirs_resume_nothing(void) {
   TEST_ASSERT_EQUAL_INT(3, sdLogSlotsNextFree(s, 1));
 }
 
+// One append per row, and the size read back once every SD_LOG_VERIFY_ROWS rows.
+void test_log_size_is_read_back_every_n_rows(void) {
+  uint32_t since = 0;
+  unsigned checks = 0;
+  for (unsigned row = 0; row < 4 * SD_LOG_VERIFY_ROWS; ++row) {
+    if (sdLogVerifyDue(&since)) ++checks;
+  }
+  TEST_ASSERT_EQUAL_UINT(4, checks);
+  TEST_ASSERT_EQUAL_UINT32(0, since);
+}
+
+// A row the write call reported short is read back at once, not N rows later.
+void test_short_row_is_read_back_at_once(void) {
+  uint32_t since = 3;
+  TEST_ASSERT_TRUE(sdLogVerifyNow(&since, false));
+  TEST_ASSERT_EQUAL_UINT32(0, since);
+  TEST_ASSERT_FALSE(sdLogVerifyNow(&since, true));
+  TEST_ASSERT_EQUAL_UINT32(1, since);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_index_parses_log_names);
@@ -157,5 +177,7 @@ int main(int, char**) {
   RUN_TEST(test_only_last_slot_and_bounds);
   RUN_TEST(test_dir_holds_slot_but_is_not_resumed);
   RUN_TEST(test_only_dirs_resume_nothing);
+  RUN_TEST(test_log_size_is_read_back_every_n_rows);
+  RUN_TEST(test_short_row_is_read_back_at_once);
   return UNITY_END();
 }

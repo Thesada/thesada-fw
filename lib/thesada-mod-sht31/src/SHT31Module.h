@@ -14,12 +14,12 @@ public:
   void loop() override;
   const char* name() override { return "SHT31"; }
   const char* configKey() override { return "sht31"; }
-  void status(ShellOutput out) override;
-  void selftest(ShellOutput out) override;
+  void status(const ShellOutput& out) override;
+  void selftest(const ShellOutput& out) override;
 
   // One-shot read for the SensorRegistry callback. Writes two lines
   // (temperature, humidity) or an error line. Returns nothing.
-  void sensorRead(ShellOutput out);
+  void sensorRead(const ShellOutput& out);
 
 private:
   void readAndPublish();
