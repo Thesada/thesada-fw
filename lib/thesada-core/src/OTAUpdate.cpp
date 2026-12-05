@@ -36,6 +36,7 @@
 #include "http_url_policy.h"
 #include "ota_health_policy.h"
 #include "elapsed_policy.h"
+#include "ota_run_policy.h"
 #include <esp_ota_ops.h>
 #include <esp_image_format.h>
 #include <esp_timer.h>
@@ -611,6 +612,12 @@ bool OTAUpdate::awaitingConfirm() {
 }
 
 uint32_t OTAUpdate::_lastCheck       = 0;
+// Set by the first begin(): a reinit keeps the running check schedule.
+static bool _checkScheduled = false;
+static std::atomic<uint32_t> _updateOwner{OTA_OWNER_NONE};
+
+bool OTAUpdate::claimUpdate(uint32_t who)   { return otaUpdateClaim(_updateOwner, who); }
+bool OTAUpdate::releaseUpdate(uint32_t who) { return otaUpdateRelease(_updateOwner, who); }
 uint32_t OTAUpdate::_checkIntervalMs = 21600000;  // 6 hours
 bool     OTAUpdate::_enabled         = true;
 bool     OTAUpdate::_checkRequested  = false;
@@ -1004,13 +1011,9 @@ void OTAUpdate::begin() {
   // ota.cmd_topic.
   registerCommandTopic();
 
-  // Run first check ~30s after boot to let things settle. Guard the
-  // unsigned subtraction: a sub-30s interval would set _lastCheck in the
-  // future, underflowing the first elapsed compare and firing at once.
-  const uint32_t settleMs = 30000;
-  _lastCheck = (_checkIntervalMs > settleMs)
-                 ? millis() - (_checkIntervalMs - settleMs)
-                 : millis();
+  // First check ~30 s after boot. begin() runs again from every MQTT reinit,
+  // which keeps the running schedule instead of a check 30 s after each one.
+  otaScheduleOnBegin(&_checkScheduled, &_lastCheck, millis(), _checkIntervalMs, 30000);
 }
 
 // ---------------------------------------------------------------------------
@@ -1340,6 +1343,12 @@ bool OTAUpdate::fetchManifest(const char* url,
 // first Update.write() past the boundary, which we propagate.
 bool OTAUpdate::applyUpdate(const String& binUrl, const String& expectedSha256,
                             size_t expectedSize) {
+  // A /ota upload writing Update at the same time would corrupt the slot.
+  if (!claimUpdate(OTA_OWNER_PULL)) {
+    Log::kvfw(TAG, "ota.phase_change from=download to=idle reason=upload_running");
+    return false;
+  }
+  struct Release { ~Release() { OTAUpdate::releaseUpdate(OTA_OWNER_PULL); } } release;
   if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
     Log::kvfe(TAG, "ota.phase_change from=download to=idle reason=update_begin_failed");
     return false;

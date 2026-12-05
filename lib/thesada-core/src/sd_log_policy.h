@@ -66,3 +66,20 @@ inline int sdLogSlotsNextFree(const SdLogSlots& s, int from) {
     if (!sdLogSlotsHas(s, i)) return i;
   return 0;
 }
+
+// Rows appended between size read-backs. Each read-back is two more opens on
+// a slow card, so a row costs one open and every Nth row three.
+static const uint32_t SD_LOG_VERIFY_ROWS = 16;
+
+// in: rows since the last read-back, whether the write call took the whole
+// row. out: true to read the size back now, and the counter restarts.
+inline bool sdLogVerifyNow(uint32_t* since, bool rowWhole) {
+  if (!rowWhole || ++*since >= SD_LOG_VERIFY_ROWS) {
+    *since = 0;
+    return true;
+  }
+  return false;
+}
+
+// in/out: rows since the last read-back. out: true on every Nth row.
+inline bool sdLogVerifyDue(uint32_t* since) { return sdLogVerifyNow(since, true); }

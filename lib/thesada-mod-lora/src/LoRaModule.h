@@ -23,7 +23,7 @@ public:
   void        loop()  override;
   const char* name()  override { return "LoRa"; }
   const char* configKey() override { return "lora"; }
-  void        status(ShellOutput out) override;
+  void        status(const ShellOutput& out) override;
 
 private:
   bool transmit(const char* msg);

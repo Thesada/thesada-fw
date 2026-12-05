@@ -91,8 +91,11 @@ littlefs commits in `close()`, whose result is dropped, so a write count says
 nothing. `Shell::writeChecked` writes or appends, closes, reads the size back
 and judges it with `fileWriteLanded`: the shell and the MQTT CLI answer
 `ok:false` with the landed byte count when the file did not grow by exactly the
-payload. The SD CSV log counts what `printf` wrote and warns once a minute on a
-short row.
+payload. The SD CSV log opens its file once per row and reads the size back
+every 16 rows (`sdLogVerifyNow`), at once after a write call that took less
+than the row, then takes the size it read as its count and warns once a
+minute. Three opens per row cost tens of ms per line on a slow card on the
+loop task.
 
 Both transports go through `Shell::writeRouted`. On LittleFS a path that
 `configPathIsLive` resolves to `/config.json` never reaches `writeChecked`:
@@ -104,9 +107,13 @@ written, and `fs.append` is refused (`fsWriteRoute`).
 How enforced: `fileWriteLanded` and `fsWriteRoute` in `config_write_policy.h`,
 host-tested in `test/test_config_write`, `configBytesAreObject` in
 `config_load_policy.h`, host-tested in `test/test_config_load`. Benched on a
-full LittleFS on 2026-11-07.
+full LittleFS on 2026-11-07. The SD read-back cadence is host-tested in
+`test/test_sd_log_policy`.
+
+Dated 2026-11-29
 
 Source: `lib/thesada-core/src/Shell.cpp` (`writeChecked`, `writeRouted`, `cmd_write`),
+`lib/thesada-core/src/sd_log_policy.h`,
 `lib/thesada-core/src/MQTTClient.cpp`, `lib/thesada-mod-sd/src/SDModule.cpp`.
 
 ---
@@ -256,14 +263,24 @@ is empty, which `begin()` / `check()` allow under `ota.allow_insecure` alone.
 Fixed 2026-11-03 (fw#50): until then the cellular client never set a CA,
 so cellular OTA ran unverified TLS whatever the config said.
 
+`httpsGet` reads the body by `Content-Length` only, so a response with a
+`Transfer-Encoding` other than identity (`httpHeaderFramed`) is refused with
+`cellular.https_get_failed reason=transfer_encoding` before any body byte
+reaches the callback. Chunk framing used to land in the OTA SHA or the
+manifest parse with no hint why. The WiFi path's `HTTPClient` dechunks.
+
 How enforced: `httpsGet` takes the CA as a required argument with no
 default, so every caller states its choice and a new one does not compile
-without it. Code review keeps a non-null CA on every path that is not an
+without it. `test/test_http_fetch` covers the header match under the 95%
+floor on `http_fetch_policy.h`. Code review keeps a non-null CA on every path that is not an
 explicit insecure opt-in. Bench check on owb-debug: `net.http` to a host
 whose cert names another domain is refused over cellular.
 
+Dated 2026-11-29
+
 Source: `lib/thesada-core/src/OTAUpdate.cpp` (`otaCellularCa`,
 `otaHttpGetCellular`, `downloadBinaryChunkedCellular`),
+`lib/thesada-core/src/http_fetch_policy.h`,
 `lib/thesada-mod-cellular/src/Cellular.cpp::httpsGet`,
 `lib/thesada-core/src/Shell.cpp` (`httpFetchRunCellular`),
 `lib/thesada-core/src/Net.h`.
@@ -299,7 +316,14 @@ Bench check on owb-debug: MQTT and `net.http` to a name the broker cert
 does not cover are refused over cellular with
 `tls.handshake_failed ... verify=0x00000004` (CN mismatch).
 
-Source: `lib/thesada-core/src/TlsClient.{h,cpp}`,
+A handshake still waiting on the peer when its budget runs out logs
+`rc=-0x6800` (`MBEDTLS_ERR_SSL_TIMEOUT`, `tlsHandshakeResult`), not the last
+`WANT_READ`, so a slow link and a protocol stall read apart in the log.
+`test/test_tls_policy` covers it under the 95% floor on `tls_policy.h`.
+
+Dated 2026-11-29
+
+Source: `lib/thesada-core/src/TlsClient.{h,cpp}`, `lib/thesada-core/src/tls_policy.h`,
 `lib/thesada-mod-cellular/src/Cellular.cpp` (`ModemSocket`, `ModemClient`,
 `tcpClient`, `httpsGet`), `lib/thesada-core/src/MQTTClient.cpp::connect`.
 
@@ -620,7 +644,7 @@ Source: `lib/thesada-core/src/setup_portal_policy.h`, `lib/thesada-core/src/Setu
 | an unread crash streak refuses confirm and does not switch slots | a missing counter must not look like a healthy zero |
 | power-on and deep sleep clear the streak; a slot switch, a healthy confirm, and a valid image one hour up write it back to zero. Panic, watchdog, and unmarked software resets count. On a confirmed image, one that otadata reads valid or undefined, an operator restart holds, and an MQTT budget reboot holds only when the image is proven on the broker. On a pending image either one is the restart into an installed update and starts a new streak of one, and on an image whose state is unread both count. Brownout, external, SDIO, and unknown hold | the counter must survive a brownout. Three crash resets reach the limit when no boot between them stays up an hour. Config saves and other operator restarts on a confirmed image do not count, and neither do broker-outage reboots on an image that has connected before, or a long outage would boot the old image. A new image is confirmed at five minutes, long before its first budget reboot after `mqtt.reboot_after_fails` failed connects, so a confirmed image that never reached the broker must count those reboots: with the default `mqtt.max_exhaust_reboots` of 3 the third one reaches the limit, and a valid image switches slots under the rule above. An undefined USB image does not switch; after the healthy hour it is marked valid, below. A budget below 3 stops rebooting first, and that image stays. A pending image counts every other reset. Its install restart starts at one because the streak before it is the installer's: a crash-looping image with no rollback target that installs a fix would hand it a streak at the limit, and the guard would roll the fix back at its first boot. One OTA reboot still stays under the limit. An image of 26.10.2 or older restarts into an update without a marker, so its install still hands the streak over. A switch that left the streak at the limit would make the next update roll back at once. The pending path with no safe other slot still confirms if that write fails, because leaving the image pending boots the slot just refused |
 | `confirmIfHealthy` runs on every main-loop turn, and `loop` calls it before the enabled and transport returns | `loop` itself is skipped when OTA is disabled or no transport is up, and that unit must still confirm or stay pending |
-| with deep sleep on, `SleepManager::loop` runs `confirmIfHealthy` first (`sleepHeldForOtaNow`), then does not sleep while `OTAUpdate::awaitingConfirm` (pending, not yet confirmed) and uptime is under `OTA_HEALTH_MIN_MS` plus `SLEEP_OTA_GRACE_MS` (30 s), logging `sleep.state_change from=awake to=held reason=ota_pending` once. Past that it sleeps and logs `sleep.ota_unconfirmed action=sleep result=rollback_at_wake` | a wake runs the bootloader, which aborts an image still pending, so a unit with `sleep.wake_s` under five minutes and no broker rolled back every good build and pulled it again. The health gate is unchanged: the hold only lets it run. A long OTA check or other loop work can pass the gate after the main loop's confirm try, so sleep tries again before it reads the state. The hold ends, so an image that will not confirm (streak at the limit, unread streak) does not keep a battery unit awake |
+| with deep sleep on, `SleepManager::loop` runs `confirmIfHealthy` first (`sleepHeldForOtaNow`), and so does the UPS mode `SleepManager::sleepNow`, which returns false and is tried again next loop. Neither sleeps while `OTAUpdate::awaitingConfirm` (pending, not yet confirmed) and uptime is under `OTA_HEALTH_MIN_MS` plus `SLEEP_OTA_GRACE_MS` (30 s), logging `sleep.state_change from=awake to=held reason=ota_pending` once. Past that it sleeps and logs `sleep.ota_unconfirmed action=sleep result=rollback_at_wake` | a wake runs the bootloader, which aborts an image still pending, so a unit with `sleep.wake_s` under five minutes and no broker rolled back every good build and pulled it again. The health gate is unchanged: the hold only lets it run. A long OTA check or other loop work can pass the gate after the main loop's confirm try, so sleep tries again before it reads the state. The hold ends, so an image that will not confirm (streak at the limit, unread streak) does not keep a battery unit awake |
 | `OTAUpdate::plannedRestart` and `OTAUpdate::brokerRestart` set an `RTC_NOINIT` word to their own magic value and restart; `recordBootStreak` reads and clears it on every boot. It holds only a software reset that carries a marker on an image whose state reads `ESP_OTA_IMG_VALID` or `ESP_OTA_IMG_UNDEFINED`, and for the broker marker only when that image is proven. On an image that reads `ESP_OTA_IMG_PENDING_VERIFY` a software reset with either marker starts the streak at one and logs `ota.crash_streak_restarted reason=install previous= streak=` | a power-on clears the streak whatever the word holds, and clears the word. Any other value reads as unplanned, and a marker read once cannot excuse a later unplanned reset. An unreadable image state counts. `plannedRestart`: shell `restart`, `fs.format`, `identity.reset`, the web restart, config save, and firmware upload, `Node.restart()`, the cert reboot, and the OTA apply. `brokerRestart`: both MQTT budget reboots. The heap watchdog and both slot switches restart without a marker and count; the switches clear the streak first |
 | an image is proven on the broker when NVS `boot` key `proven_id` holds its id: the running slot address, then the app ELF sha256 from its app descriptor. `confirmIfHealthy` writes it on its first call after the boot's first MQTT session, WiFi or cellular, unless that boot already read a match. A boot tries the write at most once; after a failed write the next boot tries again | the record names one slot and one build, so a new build, or the same build in the other slot, starts unproven. A proven image writes nothing on later boots. An unreadable descriptor or an all-zero hash never matches, so that image counts its budget reboots. One record is kept, for the last image to connect; any other image reads unproven until it connects |
 | the slot a switch came from is recorded in NVS `boot` key `left_id` by the image the switch booted: on a boot that finds the rescue flag on a pending image, `recordBootStreak` writes the other slot's address and app ELF sha256, the same id as `proven_id`. A flag of 2 always records; a flag of 1, from the older guard, records only when the two images' descriptor version, date and time differ. Every boot first removes a `left_id` that names its own slot. The other slot is not booted while its id matches the record. No `left_id`, one of any other length, or a candidate with an all-zero hash is no match. An unreadable candidate descriptor, an NVS that will not open, or a running image whose own id cannot be built refuses the switch. `left_ver`, `left_date` and `left_time` are never read, written or removed | the record stops the second switch of a ping-pong, where both images crash-loop and the left slot is not booted in between, and nothing else. A boot of the recorded slot means that slot was rewritten or the bootloader fell back to it, so the image there is not the one left even when it is the same build; a record that outlived a reinstall refused that build as a rollback target and kept a broken update. Writing it on arrival means a failed switch leaves no record. The descriptor's version, date and time come from the prebuilt IDF (`esp-idf: v4.4.7 38eeba213a`, `Mar  5 2024`, `12:12:53` on espressif32 6.13.0) and match every build on one platform, so matching on them refused every candidate, and a unit that holds only them has no record. The older guard refuses any image with its own strings, which bounds a same-platform pair, and recording its arrival there would also name an image that only installed this one after a failed switch of its own. Across platforms the strings differ and only this record bounds the pair. With every write landing, two images of this guard switch once and an old and a new image at most three times. A failed record write costs one more switch, after which the other image records this one. An image from 26.10.2 or older applies an update without a restart marker, so a flag its failed switch left still confirms the build it installs without the health gate, and across platforms that build records it as left |
@@ -629,8 +653,10 @@ Source: `lib/thesada-core/src/setup_portal_policy.h`, `lib/thesada-core/src/Setu
 
 This is not the MQTT config rollback. That one restores a broker config that never connected. This one confirms the firmware image.
 
+Dated 2026-11-19
+
 Source: `lib/thesada-core/src/ota_health_policy.h`, `lib/thesada-core/src/OTAUpdate.cpp`,
-`lib/thesada-core/src/SleepManager.cpp::loop`, `lib/thesada-core/src/sleep_policy.h::sleepHeldForOta`,
+`lib/thesada-core/src/SleepManager.cpp::loop` and `::sleepNow`, `lib/thesada-core/src/sleep_policy.h::sleepHeldForOta`,
 the `OTAUpdate::plannedRestart` and `OTAUpdate::brokerRestart` callers, `test/test_ota_health/`, `test/test_sleep_policy/`;
 the fled-release skip and its expiry are `otaFledAction` and the `otaFled*` helpers in `lib/thesada-core/src/ota_verify_policy.h`, `test/test_ota_verify/`.
 
@@ -670,10 +696,12 @@ Source: `MQTTClient.h` `MQTT_TOPIC_CAP`, `cli_topics.h` `CLI_TOPIC_CAP`,
 
 A connect commits last-good (`snapshotGoodConfig`) only when the configured host and port are the ones the session dialed (`mqttSnapshotProven`), else it logs `mqtt.config_commit_skipped reason=broker_not_live`. Without that, a session kept on the previous broker would commit the refused host as last-good, and after the next reboot no rollback would be left. The same check covers an `mqtt.port` written but not applied yet.
 
+The rollback compares the snapshot in the current format (`mqttSnapshotNormalise`, no password, fixed key order). A snapshot written before the password left it still holds `password`, and read raw it never equals the live config, so an unreachable broker after the upgrade rolled back to the same values on every exhaustion reboot and each rollback reset the reboot budget (`mqttRebootCountClear`). Normalised, the same values are no rollback and `mqtt.max_exhaust_reboots` counts down. A snapshot without a password, or one that does not parse, is compared raw.
+
 Dated 2026-11-22
 
 Source: `mqtt_topic_policy.h` (`mqttHostCopy`, `mqttHostFits`, `test/test_mqtt_topic`),
-`mqtt_rollback_policy.h` (`mqttSnapshotProven`, `mqttSessionEndpoint`, `test/test_rollback`, `test/test_rollback_session`),
+`mqtt_rollback_policy.h` (`mqttSnapshotProven`, `mqttSnapshotNormalise`, `mqttSessionEndpoint`, `test/test_rollback`, `test/test_rollback_session`),
 `MQTTClient.cpp` (`begin`, `loop`, `snapshotGoodConfig`, `mqttApplyCmdConfig`),
 `Enroll.cpp`.
 
@@ -733,9 +761,16 @@ unwrap, before every handler including the binary special cases. The mode
 is a parameter, not a global read at drain time. Command names case-fold
 exactly as `Shell::execute` dispatches them - a gate stricter than the
 dispatcher in a different casing is how `CONFIG.SET` once slipped the
-port-value rule. Serial and HTTP are
+port-value rule. The binary special cases in `runCli` (`fs.write`,
+`fs.append`, `file.write`, `fs.cat`, `cert.set`, `secret.set`) match through
+the same `cliAuthzCmdEq`, so the gate, the special cases and the shell agree
+on what a name is (`Secret.Set` used to pass the gate as `secret.set` and
+fall to the shell line path). `scripts/check-config-mask.sh` anchors the
+`fs.cat` case on that call. Serial and HTTP are
 ungated by design - serial implies physical access, HTTP has
 `web_auth_policy`. Coverage floor in `scripts/coverage-floors.txt`.
+
+Dated 2026-11-29
 
 Source: `lib/thesada-core/src/cli_authz_policy.h`, `test/test_cli_authz/`.
 
@@ -844,8 +879,24 @@ The latch is serviced from the main loop on every tick, outside
 config with MQTT disabled, where `cert.clear` arrives over the serial or
 HTTP shell.
 
-Source: `lib/thesada-core/src/Shell.cpp::cmd_cert_clear`,
-`lib/thesada-core/src/MQTTClient.cpp` (`scheduleCertReboot`,
+Shell `restart`, `fs.format --yes` and `identity.reset --yes` use the same
+latch (`MQTTClient::scheduleReboot`), so their reply publishes before the
+reboot. They rebooted inside `execute()`, and `runCli` publishes after it
+returns, so the app timed out on a command that worked. `fs.format` leaves
+LittleFS unmounted for those 3 s, so a write in the window fails, never lands
+on the fresh filesystem. The first deadline stands (`RebootLatch`), so a
+stream of commands cannot hold a reboot off. The log line is
+`mqtt.deferred_reboot reason=`.
+
+How enforced: `test/test_reboot_latch` (delay, wrap, first deadline) under
+the 95% floor on `reboot_latch_policy.h`. The reply ordering itself runs
+only on hardware.
+
+Dated 2026-11-29
+
+Source: `lib/thesada-core/src/Shell.cpp` (`cmd_cert_clear`, `cmd_restart`,
+`cmd_format`, `cmd_identity_reset`), `lib/thesada-core/src/reboot_latch_policy.h`,
+`lib/thesada-core/src/MQTTClient.cpp` (`scheduleCertReboot`, `scheduleReboot`,
 `serviceCertReboot`), `src/main.cpp::loop`.
 
 ### A stored cert is wiped only on the app's explicit "revoked"
@@ -900,7 +951,18 @@ goes back to the heap:
 | `onMessage` payload copy | `secretAlloc` / `secretFree`. PubSubClient's receive buffer is zeroed once copied, it reads no more of it |
 | CLI payload held for the deferred ring | `SecretString`, wiped when the slot drops it, run or not |
 | `runCli` request envelope, enroll cert reply | `JsonDocument` on `secretJsonAllocator()`. ArduinoJson grows a string by realloc, so clearing the final string alone leaves the earlier blocks |
-| `cert.set` and `secret.set` value buffers, `checkStoredClientCert` buffers | zeroize or `secretFree` before free. Shell `secret.set` strips its quotes in place, so no unwiped temporary holds the value |
+| `cert.set` and `secret.set` value buffers, `checkStoredClientCert` buffers | zeroize or `secretFree` before free. Shell `secret.set` splits and unquotes in the parse buffer, so it makes no copy of the value |
+
+The serial, WS, `/api/cmd` and MQTT line copies of a shell line, and the
+stack buffers a resolved secret lands in, are wiped too:
+
+| Copy | How |
+|---|---|
+| `Shell::execute` parse buffer | `SecretScrub` over the whole slot, on every return |
+| deferred ring `slot.line` and the `Shell::loop` stack line | wiped once copied out of the slot, and when `loop()` returns |
+| `pumpConsole` line buffer | wiped past `pos` after each line ends, so a line typed during the run stays |
+| `runCli` shell line | `SecretScrub` |
+| `Secret::resolve` stack buffers: MQTT `passwordBuf`, WiFi scan candidates and the sort swap, `apPassBuf`, `identity.info` `pwBuf`, the three Telegram `tokenBuf` and the send path | `SecretScrub` |
 
 `secret_heap.h` blocks carry their capacity in a header, so a free wipes
 the whole block without asking the heap. A grow copies and wipes the old
@@ -917,14 +979,21 @@ What it does not cover:
 | the Telegram Bot API request | `boundedPost` builds the request line in a plain `String`, with the `telegram_token` secret in the path, and every send frees it unwiped |
 
 How enforced: `test/test_secret_heap` under a 95% floor, with a recording
-`secretWipe`. Any new code that holds a key on the heap uses these helpers
-or zero+free with `#include <mbedtls/platform_util.h>`.
+`secretWipe` (`SecretScrub` wipes on scope end and on an early return).
+Any new code that holds a key on the heap uses these helpers or zero+free
+with `#include <mbedtls/platform_util.h>`, and a stack buffer a secret is
+resolved into gets a `SecretScrub` beside its declaration. Not covered:
+the call sites, read in review.
+
+Dated 2026-11-23
 
 Source: `lib/thesada-core/src/secret_heap.h`,
 `lib/thesada-core/src/SecretJson.cpp`,
 `lib/thesada-core/src/MQTTClient.cpp` (`connect`, `onMessage`,
 `cliInboundHandler`, `runCli`, cert.set handler, `checkStoredClientCert`),
-`lib/thesada-core/src/Shell.cpp::cmd_secret_set`,
+`lib/thesada-core/src/Shell.cpp` (`execute`, `loop`, `pumpConsole`, `cmd_secret_set`),
+`lib/thesada-core/src/WiFiManager.cpp`,
+`lib/thesada-mod-telegram/src/TelegramModule.cpp`,
 `lib/thesada-core/src/Enroll.cpp::onCert`.
 
 ### Cert+key pair are validated before they are used, not at cert.set
@@ -1116,10 +1185,12 @@ the main loop writes. Nothing it serves walks loop-owned state directly.
 | `_stateDoc` | the loop serialises it after each update into a fresh heap buffer and swaps the `_stateJson` pointer under `_stateMux`, freeing the old one outside the lock (up to 16 KB). `/api/state` sizes, then copies under the same mux and parses its own document |
 | Log ring | `Log::write` formats outside the lock and copies into the ring under `_ringMux`, the WS replay takes `Log::ringSnapshot` under the same mux. No caller holds a pointer into the ring |
 | Setup result | `applyForm` builds into loop-only buffers, the loop publishes link and error under `_resMux`, the page reads them through `SetupPortal::result`. Flags are `std::atomic<bool>` |
-| `/api/cmd` and config-write flags | `done`, `cmdOk` and `_restartPending` are `std::atomic<bool>`, so the reply buffer written before `done` is visible on the other core |
+| `/api/cmd` and config-write replies | the job writes the reply on the loop, then `deferredPublish` hands it over with an acq_rel exchange, so async_tcp reads it only after it is complete. `_restartPending` is `std::atomic<bool>` |
 | Time strings | `gmtime_r` everywhere, `gmtime` shares one static buffer across tasks |
 
 Critical sections only copy fixed buffers or swap pointers, never allocate or free.
+
+Dated 2026-11-23
 
 Source: `lib/thesada-mod-httpserver/src/HttpServer.cpp` (`updateState`, `/api/state`, WS connect replay, `_restartPending`),
 `lib/thesada-core/src/Log.cpp` (`write`, `ringSnapshot`), `lib/thesada-core/src/SetupPortal.cpp`.
@@ -1127,18 +1198,35 @@ Source: `lib/thesada-mod-httpserver/src/HttpServer.cpp` (`updateState`, `/api/st
 ### `/api/cmd` never executes shell commands inside the AsyncTCP callback
 
 `Shell::execute` is dispatched via `Shell::enqueueDeferred` to the
-main-loop drain. The async-task stack is sized for WS frame dispatch;
-any command that reaches LittleFS / MQTT / TLS / Lua can overflow it
-from there. Response is held via shared_ptr until the ring drains or
-a 5 s ceiling expires (503 if ring busy, 504 on timeout).
+main-loop drain. The async-task stack is sized for WS frame dispatch,
+and any command that reaches LittleFS / MQTT / TLS / Lua can overflow it
+from there. The handler never waits for the drain: it queues the job and
+hands the request a `DeferredResponse`. The job fills a shared
+`DeferredReply` and publishes it (`deferredPublish`), and async_tcp sends
+it from its own poll, every 500 ms, so the request is only touched on
+async_tcp. 503 when the ring is full. After 5 s without a reply the poll
+sends the 504 once, and a job that runs later finds its reply abandoned.
+The config writes (`/api/config`, `/api/file` onto `/config.json`) answer
+the same way. `HttpServer::loop` waits 1 s before an API restart, so a reply
+published just before it still leaves on the next poll.
+
+Why: the handler spin-yielded up to 5 s on the async_tcp task, and no other
+HTTP or WebSocket traffic was served meanwhile.
 
 Same rule applies to WebSocket shell input.
 
 How enforced: any new handler that runs a shell command must use
 `Shell::enqueue` or `Shell::enqueueDeferred`, never `Shell::execute`
-directly.
+directly. The hand-over (wait, result, a single 504, a late job) and the
+config reply bodies are host-tested in `test/test_deferred_reply` under
+the 95% floor on `deferred_reply_policy.h`. Not covered: `DeferredResponse`
+on the library's poll. Bench check: a `/api/cmd` that runs 3 s answers 200
+while `/api/state` and the WS terminal keep answering.
 
-Source: `lib/thesada-mod-httpserver/src/HttpServer.cpp::cmdHandler`,
+Dated 2026-11-23
+
+Source: `lib/thesada-mod-httpserver/src/HttpServer.cpp::cmdHandler`, `::_replyDeferred`,
+`lib/thesada-core/src/deferred_reply_policy.h`,
 `lib/thesada-core/src/Shell.cpp::enqueueDeferred`.
 
 ### Default/empty `web.password` serves no authenticated route
@@ -1338,13 +1426,34 @@ it. The rule is about callback ordering rather than one server: any
 upload API that streams chunks before a completion handler runs must
 authenticate at the first chunk, not at the end.
 
+One writer drives the global `Update` object at a time
+(`OTAUpdate::claimUpdate`, `otaUpdateClaim`). The pull OTA claims it in
+`applyUpdate` and frees it on every return, an `/ota` upload claims it at
+chunk 0 after auth and frees it when its connection ends, aborting an
+`Update` it left running. A refused upload drops every chunk, logs
+`web.ota_upload_refused reason=update_running` and answers 409, a refused
+pull logs `reason=upload_running` and publishes `failed`. A pull OTA in
+the middle of an upload, or two uploads at once, wrote one slot from two
+tasks, so `Update.end` failed with a confusing error.
+
+`OTAUpdate::begin()` runs again from every MQTT reinit and keeps the
+running check schedule (`otaScheduleOnBegin`). It reset `_lastCheck`, so a
+periodic check fired 30 s after every `config.reload` that changed a
+network key.
+
 How enforced: both upload callbacks bail before their first `Update`
-call when the auth marker is absent. Any new firmware-accepting
-endpoint (HTTP or otherwise) authenticates before the first byte
-reaches `Update`, not in a completion handler.
+call when the auth marker is absent or the claim was refused. Any new
+firmware-accepting endpoint (HTTP or otherwise) authenticates before the
+first byte reaches `Update`, not in a completion handler, and claims
+`Update` first. `test/test_ota_run` (one owner, no re-entry, only the owner
+releases, first check base, reinit keeps the schedule) under the 95% floor
+on `ota_run_policy.h`.
+
+Dated 2026-11-29
 
 Source: `lib/thesada-mod-httpserver/src/HttpServer.cpp` (`/ota` upload
-lambda).
+lambda), `lib/thesada-core/src/OTAUpdate.cpp` (`applyUpdate`, `begin`,
+`claimUpdate`), `lib/thesada-core/src/ota_run_policy.h`.
 
 ### A POST body is buffered per request, only after auth, and capped
 
@@ -1461,7 +1570,21 @@ walks every token slot regardless of an early match, so neither the
 per-byte compare nor the slot loop leaks token correctness via
 response timing.
 
-Source: `lib/thesada-mod-httpserver/src/HttpServer.cpp::_validateToken`.
+Basic auth is constant-time too. `_checkAuth` decodes the header itself
+and compares `user:pass` with `webAuthBasicEq`, whose time depends on the
+configured pair's length only, then wipes the decoded bytes. It went
+through the library's `req->authenticate`, a `strcmp`. The 5-fail lockout
+made the timing channel impractical, but a reader of this title could
+assume both. `authenticate` no longer appears in the HTTP server module,
+and `scripts/check-route-auth.sh` fails on any new use.
+
+How enforced: `test/test_web_auth` (exact pair, length, a NUL inside the
+decoded bytes) under the 95% floor on `web_auth_policy.h`.
+
+Dated 2026-11-29
+
+Source: `lib/thesada-mod-httpserver/src/HttpServer.cpp` (`_validateToken`,
+`_checkAuth`), `lib/thesada-core/src/web_auth_policy.h`.
 
 ### HTTP rate limiter: 5 fails -> 30 s lockout, 16 IP table plus one overflow entry, auto-reset on success
 
@@ -1491,7 +1614,15 @@ handler authenticates through `_authOrReply` or `_bodyOrReply` (one count per
 request), chunk 0 of a body or `/ota` upload counts through `_authCounted`, and
 `scripts/check-route-auth.sh` in `make lint` matches identifiers outside `//`
 comments in the HTTP server module, where every route lives, and fails on any
-raw `_checkAuth` beyond its allowlist, each allowed line exactly once.
+raw `_checkAuth` beyond its allowlist, each allowed line exactly once. The
+same gate fails on a route (`server.on` or a handler's `setUri`) that reaches
+none of `_authOrReply`, `_bodyOrReply` or `_authCounted` before the next
+route, unless the gate lists it public (`/`, `/setup`, `/api/info`,
+`/api/state`), and on a public entry that matches no route. It only caught
+raw auth calls before, so a new route with no auth at all passed. A body
+whose chunk 0 passed auth is checked again at completion but never counted
+as a guess there (`webAuthCountsAsGuess` `chunk0Accepted`), so a token that
+expires during the upload is refused without a lockout count.
 
 Source: `lib/thesada-core/src/login_rate_policy.h`,
 `lib/thesada-mod-httpserver/src/HttpServer.cpp` (`_rlAllow`, `_rlFail`,
@@ -1835,22 +1966,27 @@ a hold longer than the 30 s task watchdog. Every wait is fed:
 | A console line pumped from a wait that holds the bus (`pumpConsoleHeld`: SIM, RF settle, hard reset, GNSS, `+CNTP:`) gets no guard (`cellAtNestedRefused`, log `cellular.at_refused reason=console_in_exchange`). The holder re-takes a recursive mutex freely, and the refusal comes before any streak count | a `cell.at` or `net.ntp` typed during the `+CNTP:` wait ran on the bus in the middle of the exchange and could eat the URC the wait was reading |
 | `cellAT` and the `+CDNSGIP:` and `+CNTP:` waits read whole lines (`CellLine`, an overlong line dropped whole) and hand every `+CASTATE:` close and `+CADATAIND:` to its socket (`cellSocketUrc`) | those readers dropped socket URCs, so a close was seen only on the next socket read |
 | The open and send failure streaks are kept per socket slot (`CellFailStreaks`). A success clears only its own slot, and the power cycle one slot earns clears every slot | one shared open streak let an HTTPS success on slot 1 wipe the count of an MQTT slot 0 that kept failing, so it never reached the recycle |
+| One stalled send counts one send failure (`CellSendStall`). A short write counts only when none is pending on its slot, and a send that lands, a fresh socket or 12 s (past the 10 s `TlsClient` write timeout) clears it | `TlsClient::write` retries a refused `+CASEND` every 2 ms, and each retry counted, so one stalled publish ran the 40 s bearer recycle and then the 60 s hard reset inside one write on the loop task |
+| `waitChunked` reads whole lines off the bus itself (`CellLine`, `cellFinalCode`): OK is 1, ERROR or a `+CME` / `+CMS` error is 2, socket URCs go to their socket | it called TinyGSM `waitResponse` in 1.5 s slices, and each timed-out slice dropped its partial line, so an OK split across two slices was lost and `+CNACT` waited out its full 30 s |
 
 How enforced: `test/test_boot_wait_policy` (slices walk any budget, fed),
 `test/test_cell_recover` (step per streak, reset over recycle, driver
-task, one slot's success keeps the other slot's streak) and
+task, one slot's success keeps the other slot's streak, a retried send
+counts once) and
 `test/test_cell_at` (nested console refused, recursion and other tasks
-not, line reader, socket URCs, `+CNTP:` and `+CDNSGIP:` parse) under the
+not, line reader, socket URCs, `+CNTP:` and `+CDNSGIP:` parse, final codes
+across a split line) under the
 95% floors on `boot_wait_policy.h`, `cell_recover_policy.h` and
 `cell_at_policy.h`. The fed take and the refusal itself run only on hardware.
 
 The held-pump count (`s_heldPumps`) is a `std::atomic`: `ATGuard` reads it
 before it takes the mutex, from any task.
 
-Dated 2026-11-21
+Dated 2026-11-29
 
 Source: `lib/thesada-mod-cellular/src/Cellular.cpp` (`atTake`, `ATGuard`,
-`pumpConsoleHeld`, `noteSocketUrc`, `waitUrcLine`, `socketRecover`,
+`pumpConsoleHeld`, `noteSocketUrc`, `waitUrcLine`, `waitChunked`, `socketRecover`,
+`socketSendFailed`,
 `Cellular::loop`), `lib/thesada-core/src/boot_wait_policy.h`,
 `lib/thesada-core/src/cell_recover_policy.h`, `lib/thesada-core/src/cell_at_policy.h`.
 
@@ -1901,6 +2037,13 @@ task (`httpJobAbandon`), which frees the job once its own bounds end the GET
 (`httpJobFinish`). Nothing leaks and nothing is freed twice, whichever side
 gets there first.
 
+One `net.http` fetch runs at a time on either transport. The job holds an
+`HttpSlotClaim` for its whole life, so an abandoned fetch keeps the claim
+until its task frees the job, and the next `net.http` answers `net.http:
+busy` (`ok:false`, `shell.http_skipped reason=busy`). A second fetch beside
+an abandoned WiFi one spawned another 12 KB task and TLS session beside the
+MQTT session, and only the 60 s heap watchdog bounded it.
+
 The cellular fetch subscribes its task to the task watchdog for the GET.
 The modem socket and `TlsClient` feed it, and IDF 5 logs `task not found`
 at ERROR, inside a critical section, for every feed from a task it does
@@ -1915,7 +2058,9 @@ ping never meets the next keepalive check. `MQTTClient::tick` does nothing while
 call into the client is under way (`ClientCall` in `loop`, `publish`,
 `publishRetained`, `dropSession` and `tick`): a modem hard reset inside a
 slot-0 write pumps the console, and a `net.http` typed there must not
-re-enter PubSubClient or its TLS session.
+re-enter PubSubClient or its TLS session. The count is a `std::atomic<int>`
+(`ClientCallCount`), so a scope entered from a second task cannot lose an
+update and leave it above 0, which would stop `tick` for good.
 
 With the fetch off the loop task, three more rules hold:
 
@@ -1948,8 +2093,9 @@ How enforced: `test/test_http_fetch` (preview cap, read budget, a 1 s MQTT
 tick across the wait and the `millis()` wrap, a ticked ping inside the
 broker grace where an unticked wait is not, job hand-off in either order,
 slot claim) under the 95% floor on `http_fetch_policy.h`, and
-`test/test_shell_line` (`shellPumpAllowed`). Not covered: the task split,
-the watchdog subscription, the `ClientCall` guard and both stack margins
+`test/test_shell_line` (`shellPumpAllowed`), and `test/test_client_call`
+(the count is atomic and nests back to idle). Not covered: the task split,
+the watchdog subscription, the `ClientCall` call sites and both stack margins
 run only on hardware. Bench check on owb-debug with WiFi down: `net.http`
 from the MQTT CLI against a large body answers within about 30 s, the MQTT
 session stays up (no `mqtt.state_change ... to=disconnected`),
@@ -1980,12 +2126,14 @@ mbedTLS error (`shell.http_done ... tls_err=`, `enroll.post_failed tls_err=`).
 `tlsHeapYieldDue`, `tlsHeapYieldPlan`, `tlsHoldActive` and `tlsReconnectHeld`
 are host-tested in `test/test_http_fetch`.
 
-Dated 2026-11-22
+
+Dated 2026-11-29
 
 Source: `lib/thesada-core/src/http_fetch_policy.h`,
 `lib/thesada-core/src/enroll_policy.h` (`enrollTaskBudgetSpent`, `test/test_enroll_policy`),
 `lib/thesada-core/src/Shell.cpp` (`httpFetchTask`, `httpFetchRunCellular`,
 `cmd_http`, `pumpConsole`, `begin`),
+`lib/thesada-core/src/client_call_policy.h`,
 `lib/thesada-core/src/MQTTClient.cpp` (`tick`, `ClientCall`, `yieldTlsHeap`,
 `releaseTlsHeap`, `loop`), `lib/thesada-core/src/Enroll.cpp` (`startJob`,
 `startCheck`, `enrollTask`, `loop`),
@@ -2371,9 +2519,11 @@ buffer costs 1024 bytes of `.bss`.
 
 A command registered with `restFrom` gets `argv[restFrom]` as the rest of
 the line, inner spaces and tabs kept, trailing ones cut: `config.set`,
-`secret.set`, `fs.write` and `fs.append` from argv[2], `cell.at`,
+`fs.write` and `fs.append` from argv[2], `secret.set`, `cell.at`,
 `lora.send` and `lua.exec` from argv[1]. A value that must end in
 whitespace is quoted (`config.set` and `secret.set` strip one pair).
+`secret.set` splits its field off that rest itself, so a field with a
+space is quoted: `secret.set "wifi.password:My SSID" <value>`.
 
 Why: every error went out as `ok:true`, so the app's config editor showed
 "saved" for a rejected `config.set`. One static parse buffer let a nested
@@ -2385,6 +2535,8 @@ How enforced: `test/test_shell_line` (`shellDispatchResult`,
 `shellParseSlot`, `shellSplitLine` with `restFrom`) under the 95% floor
 on `shell_line_policy.h`. Not covered: the transports' mapping and the
 nested console path run only on hardware.
+
+Dated 2026-11-23
 
 Source: `lib/thesada-core/src/shell_line_policy.h`,
 `lib/thesada-core/src/Shell.cpp` (`execute`, `fail`, `pumpConsole`),
@@ -2403,6 +2555,23 @@ reject-over-truncate policy as the `fs.write`/`config.set` guards.
 
 Source: `lib/thesada-core/src/MQTTClient.cpp::enqueue`,
 `lib/thesada-core/src/MQTTClient.h::MQTTMessage`.
+
+### A module's combined JSON is published whole or not at all
+
+The battery and GNSS combined topics serialize into fixed 128 and 192 byte
+buffers through `jsonSerializeWhole`, which refuses a document that does
+not fit instead of clipping it. A refused one is logged
+(`battery.publish_skipped` / `gnss.publish_skipped reason=payload_too_large`)
+and still reaches the EventBus. Today's documents fit.
+
+How enforced: `test/test_json_payload` under the 95% floor on
+`json_payload_policy.h`.
+
+Dated 2026-11-23
+
+Source: `lib/thesada-core/src/json_payload_policy.h`,
+`lib/thesada-mod-battery/src/BatteryModule.cpp`,
+`lib/thesada-mod-gnss/src/GNSSModule.cpp`.
 
 ### Meshtastic frame bounds checks are wrap-proof
 
@@ -2696,8 +2865,9 @@ later answers NOTDIR there. The owb build links esp_littlefs 1.22.3
 Every writer shares `/config.json.tmp`, so `writeFile` runs only on the
 main loop. Two writers on two tasks would interleave their bytes in the
 one tmp and rename a mix over `/config.json`. The HTTP writers parse-check
-on the AsyncTCP task and run `writeFile` from the Shell deferred ring,
-waiting up to 5 s like `/api/cmd`.
+on the AsyncTCP task and run `writeFile` from the Shell deferred ring, and
+the reply leaves from async_tcp's poll once the job published it, like
+`/api/cmd`. The AsyncTCP task never waits for the write.
 
 Before any write, 401, 411, 413 and 400 "body not received" come from the
 body rule ("A POST body is buffered per request, only after auth, and
@@ -2709,7 +2879,7 @@ step replies:
 |---|---|
 | 400 | body is not one JSON object, nothing written |
 | 503 | Shell deferred ring full, nothing written, safe to retry |
-| 504 | main loop did not drain in 5 s, the write may still land (and `/api/config` then restarts) |
+| 504 | no reply from the main loop within 5 s, the write may still land (and `/api/config` then restarts) |
 | 500 | the write failed, the old file is intact |
 | 200 | the new file is on disk. `/api/config` restarts, `/api/file` reports the bytes on disk |
 
@@ -2722,7 +2892,7 @@ tmp (`config.save_failed reason=too_deep`, `configDepthOk`), so it never saves
 a file the next load refuses. `writeRaw` gets the same bound from its parse.
 `configDepthOk` against the load parse is host-tested in `test/test_config_load`.
 
-Dated 2026-11-21
+Dated 2026-11-23
 
 Source: `lib/thesada-core/src/Config.cpp::writeFile`, `::writeRaw`, `::commit`,
 `lib/thesada-core/src/Shell.cpp::writeRouted`,
@@ -2736,7 +2906,17 @@ Dashboard XSS path uses `_escEl.textContent = s; return _escEl.innerHTML`
 to escape any user-influenced string before it lands in HTML. Avoids
 hand-rolling escape tables.
 
-Source: `lib/thesada-mod-httpserver/src/dashboard.html.h` `esc` helper.
+`GET /api/files` escapes each file name into its JSON string
+(`jsonAppendEscaped`: quote, backslash and control bytes), so a name with
+`"` or `\`, which `pathSafe` allows, no longer breaks the list. The
+dashboard then escapes it again for HTML. Host-tested in
+`test/test_json_payload` (names parse back).
+
+Dated 2026-11-29
+
+Source: `lib/thesada-mod-httpserver/src/dashboard.html.h` `esc` helper,
+`lib/thesada-mod-httpserver/src/HttpServer.cpp` (`/api/files`),
+`lib/thesada-core/src/json_payload_policy.h`.
 
 ---
 
@@ -2795,11 +2975,20 @@ Source: `lib/thesada-core/src/MQTTClient.cpp::connect`, `begin`,
 
 ### A critical mqtt config that never connects rolls back to the last-good snapshot
 
-The connection-critical keys (`broker`, `port`, `user`, `password`)
+The connection-critical keys (`broker`, `port`, `user`, by `mqttCriticalJsonOf`)
 snapshot to NVS (`thesada-boot`, `mqtt_lg`) on every successful connect
 whose dialed host and port are the configured ones (`mqttSnapshotProven`).
 When an exhaustion reboot fires, the config that is failing is recorded to
-`mqtt_rb_cfg`. At boot `rollbackIfUncommitted()` restores the snapshot only
+`mqtt_rb_cfg`. At boot The password is not part of the set. A snapshot held the config.json
+password, a second plaintext copy in `thesada-boot` on a config.json device,
+and "" on an NVS device, where `Secret::resolve` reads NVS first, so it could
+never restore one. A restore keeps the live password, and a last-good dial
+resolves the password from NVS, then the live config. A password-only change
+is no critical change: a wrong one spends the bounded broker budget like an
+offline broker. A push that changes broker and config.json password together
+rolls back the broker and keeps the new password. A snapshot written before
+this change still holds its password until the next successful connect
+rewrites it. At boot `rollbackIfUncommitted()` restores the snapshot only
 when the still-current critical config equals `mqtt_rb_cfg` (this exact
 config rebooted without connecting) AND differs from `mqtt_lg`. Keying on
 the recorded failing candidate - not merely a nonzero reboot counter - is
@@ -2813,7 +3002,7 @@ The restore goes through `Config::edit`. When that write fails, the live
 doc keeps the failing config, so the session still dials last-good:
 `rollbackIfUncommitted` sets a session flag (`mqtt.config_rollback_save_failed
 action=dial_last_good`), and `begin()`, the deferred reinit and `connect()`
-take broker, port, user and password from the `mqtt_lg` snapshot while the
+take broker, port and user from the `mqtt_lg` snapshot while the
 live critical config still equals `mqtt_rb_cfg` (`mqttRollbackSessionLastGood`).
 An edit since ends it (`mqtt.config_rollback_session_end`), and so does a
 snapshot that is not a valid object with a broker. A snapshot parse that
@@ -2832,6 +3021,8 @@ missing candidate and a snapshot without a broker all dial the live config.
 `mqttRollbackSessionDecide()` in `test/test_rollback_session`: a parse with no heap is RETRY, a
 truncated, non-object, too deep or brokerless snapshot is LIVE.
 `snapshotGoodConfig()` checks `mqttSnapshotProven()` first, same test file.
+`mqttCriticalJsonOf()` there too: no password in the snapshot, a
+password-only change compares equal.
 
 When the fallback ends on a live config with no broker, `connect()` clears
 the cached broker and dials nothing in that call
@@ -2840,9 +3031,10 @@ the cached broker and dials nothing in that call
 broker. Later attempts follow `mqttShouldDial`. `mqttSessionEndpoint` is
 host-tested in `test/test_rollback_session`.
 
-Dated 2026-11-21
+Dated 2026-11-29
 
 Source: `lib/thesada-core/src/mqtt_rollback_policy.h::mqttRollbackShould`, `mqttSnapshotProven`,
+`mqttCriticalJsonOf`,
 `mqttRollbackSessionLastGood`, `mqttRollbackSessionDecide`, `mqttSessionEndpoint`,
 `MQTTClient.cpp::snapshotGoodConfig`, `rollbackIfUncommitted`, `rollbackSessionState`, `connect`;
 `src/main.cpp` boot call.
@@ -2866,7 +3058,11 @@ is permanent, not a deprecation.
 Provisioned via the `secret.set` MQTT cli handler (binary payload
 `<field>\n<value>`, mirrors cert.set) and the serial `secret.set` /
 `secret.clear`. `secret.info` reports presence only and never echoes a
-stored value (write-only contract). Per-network wifi passwords key off a
+stored value (write-only contract). An empty value clears the field, and
+the reply says `secret cleared`, never `secret stored`. On the MQTT binary
+path a value of exactly `""` is that clear, as on the shell, and every
+other value is stored as sent. A `secret.clear` that NVS refuses, or an
+unknown field, fails the command (`ok:false`). Per-network wifi passwords key off a
 short SSID hash so the NVS key fits the 15-char limit.
 
 `Secret` uses the raw IDF `nvs` API, not Arduino `Preferences`: a read-only
@@ -2886,10 +3082,34 @@ How enforced: any new plaintext-secret read site routes through
 `Secret::resolve` with a `MAX_LEN` buffer; any new provisioning path zeroes
 the transient value buffer (see the mTLS-zeroize invariant). `secret.info`
 must never print a value.
+The split and reply lines are host-tested in `test/test_secret_cli` under
+the 95% floor on `secret_cli_policy.h`.
+
+A station network's password key is `wifi_pw_` plus the low 24 bits of
+FNV-1a over the SSID (`secretWifiKey`), so two networks on one key share one
+stored password and the second `secret.set` overwrites the first. Every
+config writer refuses a doc that adds such a pair: the same SSID twice, or
+two SSIDs whose keys collide (`configWifiDupNew`, log `reason=duplicate_ssid
+index=`). `Config::commit` (config.set, config.del, the MQTT push, the setup
+portal, `cmd/config`), `Config::writeRaw` (`fs.write`, the staged editor
+save) and `POST /api/config` call `Config::wifiDupRefused` first. A pair the
+live doc already holds does not block other edits, so a device that has one
+stays configurable, and the boot load and migration never refuse. The key
+stays 24 bits (decision 2026-11-27): a collision, about 1 in 16M per pair,
+is now refused at write instead of sharing a key silently, and a wider key
+needs an NVS migration of every stored wifi password.
+
+`test/test_config_wifi` covers a repeat, a real 24-bit collision
+(`net-3j8`, `net-aj1a`), a pair already live and a new pair beside it, under
+the 95% floor on `config_wifi_policy.h`.
+
+Dated 2026-11-29
 
 Source: `lib/thesada-core/src/Secret.h`, `Secret.cpp`;
+`lib/thesada-core/src/config_wifi_policy.h`, `lib/thesada-core/src/Config.cpp` (`wifiDupRefused`);
 `lib/thesada-core/src/MQTTClient.cpp` (connect read site + secret.set
 handler); `lib/thesada-core/src/Shell.cpp` (`secret.*`);
+`lib/thesada-core/src/secret_cli_policy.h`;
 `lib/thesada-core/src/WiFiManager.cpp`,
 `lib/thesada-mod-telegram/src/TelegramModule.cpp`,
 `lib/thesada-mod-httpserver/src/HttpServer.cpp`.
@@ -3065,8 +3285,14 @@ string is present too and closes the same way (`shell.mode_unrecognised
 value=""`), so a blank UI field cannot open the HTTP command, file and
 terminal routes. Only a missing `mode` key is `full`. `shell.ready` logs the
 mode applied, not the raw value. A hardening request the firmware
-cannot read exactly must not silently serve the full surface. The mode is resolved once on first use, not
-per command - it changes on reboot, which is also when a config push lands.
+cannot read exactly must not silently serve the full surface. The mode is
+resolved on the main loop at first use and again from a `Config::onChange`
+hook on every config change (`shellModeOf`), and read by any task from an
+atomic, so `config.set shell.mode off` plus `config.reload` closes the
+serial, HTTP and inbound MQTT gates at once and logs `shell.mode_changed`.
+It was latched at first use, so the CLI stayed open until a reboot while the
+reply said saved. Opening the MQTT CLI from a closed mode needs the `cli/#`
+subscription, which the next reconnect or restart registers.
 
 The HTTP file manager is the same capability as `fs.write` and `fs.rm`, so
 `POST` and `DELETE /api/file` close with the command surface in every
@@ -3079,7 +3305,7 @@ back to `full` and restart, and an OTA upload can replace the firmware. The
 mode narrows what an operator exposes by accident, the web password is what
 keeps an attacker out.
 
-How enforced: `shellModeResolve` / `shellModeParse` /
+How enforced: `shellModeOf` / `shellModeResolve` / `shellModeParse` /
 `shellModeSerialAllowed` / `shellModeMqttAllowed` / `shellModeHttpAllowed` /
 `shellModeHttpSurfaceAllowed` (`shell_mode_policy.h`,
 host-tested in `test/test_shell_mode` under a 95% floor). The MQTT gate skips
@@ -3088,8 +3314,10 @@ the `cli/#` subscription at both registration sites AND guards
 transport that reaches `Shell` must add its own gate here; the predicate list
 is the checklist.
 
+Dated 2026-11-29
+
 Source: `lib/thesada-core/src/shell_mode_policy.h`,
-`lib/thesada-core/src/Shell.cpp` (`mode`, `pumpConsole`),
+`lib/thesada-core/src/Shell.cpp` (`mode`, `shellModeRefresh`, `begin`, `pumpConsole`),
 `lib/thesada-core/src/MQTTClient.cpp` (`cliInboundHandler`, `begin`,
 `reinitSubscriptions`),
 `lib/thesada-mod-httpserver/src/HttpServer.cpp` (`cmdHandler`, `_ws`,
@@ -3153,7 +3381,7 @@ Every probe on the roster is listed in the `temperature` event and the
 combined `<prefix>/sensor/temperature` payload every cycle. A probe whose
 read failed, or whose reading the plausibility guard held back, is
 `{ name, address, stale: true }` with no `temp_c` or `temp`, and its
-per-sensor topic is not published that cycle; its HA discovery carries
+per-sensor topic gets no message that cycle; its HA discovery carries
 `expire_after` of three `temperature.interval_s` (`tempExpireAfterS`), so
 HA marks the entity unavailable instead of showing the last value. The
 sampler and the expiry both read the interval through `tempIntervalS`, which
@@ -3263,6 +3491,71 @@ Source: `lib/thesada-core/src/ads_sample_policy.h`,
 `lib/thesada-mod-ads1115/src/ADS1115Module.cpp` (`readChannelRms`,
 `sampleRms`, `markOnline`, `markClipped`, `loadChannels`),
 `scripts/static-check.sh`.
+
+---
+
+## Power
+
+### The cell keeps a reserve, and UPS mode raises one alert per mains change
+
+`PowerManager::begin` writes the AXP2101 low-battery shutdown threshold
+(REG 0x1A bits 3:0) to `PMU_SHUTDOWN_PCT` 10 % and the VSYS power-down
+voltage (REG 0x24 bits 2:0) to `PMU_VOFF_MV` 3000 mV on every PMU board,
+and logs `power.pmu_reserve` with the chip value before and after. It logs
+the raw power-on and power-off source registers (REG 0x20, 0x21) first.
+`power.pmu_boot` prints both raw and by bit name (`on=`, `off=`).
+Power-on sources are set in the chip's OTP (REG 0x20 is a read-only
+status), so VBUS insert powering a shut-down board back on is not
+guaranteed: the datasheet marks it as a customisation. The PWR key always
+works. VBUS means USB-C: the T-SIM7080G solar plug charges the cell through a
+separate CN3065 and is invisible to the AXP2101.
+
+The gauge level is only an IRQ (REG 0x48 bit 6). The chip never powers
+off on it, so `PowerManager::loop` polls it once a second on every PMU
+board, UPS mode or not, and decides in `pmuReserveStep`. With VBUS in it
+clears the bit and stays up. On battery it logs `power.reserve_reached`,
+raises one `power_reserve_shutdown` alert at severity `crit` and asks for
+one `sensors.read`. 10 s after the MQTT link is up (at most 120 s without
+one) it flushes MQTT, disables and clears every PMU IRQ, so a held IRQ pin
+cannot power the chip back on, and writes REG 0x10 bit 0. VBUS back during
+that wait cancels it. While it waits the UPS poll and its sleep are held.
+
+UPS mode (`power.ups`, default off) decides in `ups_policy.h`. Disabled,
+the state is mains and no alert, sleep or modem change happens. Enabled,
+VBUS is read once a second and a flip needs 3 agreeing reads. Mains to
+battery raises one `power_on_battery` alert at severity `crit`. Battery below `pct` (an
+unknown percent never counts) goes low and stays low until VBUS returns,
+so a bouncing fuel gauge cannot flap it. Battery or low to mains raises
+one `power_restored` at `warn`. Every transition logs `power.state_change` and is
+saved in NVS, so a board that powered off on battery raises
+`power_restored` on the next boot with VBUS in, and a deep-sleep wake resumes
+the low cycle. One low cycle waits for an MQTT session (at most 240 s),
+publishes `sensors.read`, which every sensor module turns into a reading
+on its next loop, waits 15 s and calls `SleepManager::sleepNow`. That
+holds while a pending OTA image waits for its confirm, as `sleep.enabled`
+does, and the cycle tries again each loop. Its pre-sleep hook cuts DC3 and BLDO2 after the MQTT flush, and the next
+boot's `setModemRails` restores them. `sleep_s` is held to 60 s .. 1 day.
+
+Why: on 2026-11-08 the owb drained on battery, the AXP2101 shut down at
+its chip default and nothing powered it back on, and no alert said it was
+on battery. Restored VBUS is seen at the next wake, at most `sleep_s`
+later: the PMU IRQ line (IO6) is not a wake source yet (gap).
+
+How enforced: `test/test_ups_policy` covers the debounce and a glitch,
+one event per transition over a whole outage, the alert severity per event, the latch, an unknown
+percent, disabled, the drained-boot restore, the cycle timing, the
+reserve constants in register range, the reserve step (the IRQ with VBUS
+in never powers off, one alert, the settle from link-up, the 120 s cap,
+VBUS back cancels) and the source bit names, under a 95% floor on
+`ups_policy.h`. The register writes, the IRQ poll, NVS, the sleep and the
+power-off run only on hardware.
+
+Dated 2026-11-28
+
+Source: `lib/thesada-core/src/ups_policy.h`,
+`lib/thesada-mod-powermanager/src/UpsMode.cpp`,
+`lib/thesada-mod-powermanager/src/PowerManager.cpp`,
+`lib/thesada-core/src/SleepManager.cpp`.
 
 ---
 

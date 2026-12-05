@@ -20,8 +20,8 @@ public:
   void loop() override;
   const char* name() override { return "SDModule"; }
   const char* configKey() override { return "sd"; }
-  void status(ShellOutput out) override;
-  void selftest(ShellOutput out) override;
+  void status(const ShellOutput& out) override;
+  void selftest(const ShellOutput& out) override;
 
   static bool mounted();
   // Append one CSV row: timestamp,sensor,json_data

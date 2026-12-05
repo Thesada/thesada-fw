@@ -11,9 +11,24 @@
 // config equals the recorded failing candidate (rbCfg), and it differs from
 // last-good. A merely-offline broker (cur == lg) and a recovery edit made after
 // an unrelated streak (cur != rbCfg) both return false.
-inline bool mqttRollbackShould(const char* lg, bool haveLg,
+inline size_t mqttCriticalJsonOf(JsonVariantConst m, char* out, size_t maxLen);
+
+// A snapshot written before the password left it is re-read in the current
+// format, so it compares equal to the live critical config. in: snapshot text,
+// buffer. out: bytes written, 0 when it holds no password, does not parse or fit.
+inline size_t mqttSnapshotNormalise(const char* lg, char* out, size_t maxLen) {
+  if (!lg) return 0;
+  JsonDocument d;
+  if (deserializeJson(d, lg) || !d.is<JsonObject>()) return 0;
+  if (!d["password"].is<const char*>()) return 0;   // already current: compare raw
+  return mqttCriticalJsonOf(d.as<JsonVariantConst>(), out, maxLen);
+}
+
+inline bool mqttRollbackShould(const char* lgRaw, bool haveLg,
                                const char* rbCfg, const char* cur) {
-  if (!haveLg || !lg || !*lg) return false;   // no snapshot to fall back to
+  if (!haveLg || !lgRaw || !*lgRaw) return false;   // no snapshot to fall back to
+  char lgBuf[384];
+  const char* lg = mqttSnapshotNormalise(lgRaw, lgBuf, sizeof(lgBuf)) ? lgBuf : lgRaw;
   if (!rbCfg || !*rbCfg) return false;        // no failing candidate recorded
   if (!cur) return false;
   if (strcmp(cur, rbCfg) != 0) return false;  // current != the config that failed
@@ -96,4 +111,18 @@ inline MqttEndpoint mqttSessionEndpoint(bool lastGood, bool wasFallback, const c
   if (!lastGood && !wasFallback) return MQTT_EP_KEEP;
   if (host && *host) return mqttHostFits(host, MQTT_BROKER_HOST_CAP) ? MQTT_EP_SET : MQTT_EP_CLEAR;
   return lastGood ? MQTT_EP_KEEP : MQTT_EP_CLEAR;
+}
+
+// The connection-critical mqtt keys in a fixed order, so two equal configs
+// give equal strings. No password: a snapshot held a second plaintext copy on
+// a config.json device and "" on an NVS one, which a rollback could not use.
+// in: the mqtt section, buffer. out: bytes written, 0 when it does not fit.
+inline size_t mqttCriticalJsonOf(JsonVariantConst m, char* out, size_t maxLen) {
+  if (!out || maxLen == 0) return 0;
+  JsonDocument d;
+  d["broker"] = m["broker"] | "";
+  d["port"]   = m["port"] | 0;
+  d["user"]   = m["user"] | "";
+  const size_t n = serializeJson(d, out, maxLen);
+  return (n > 0 && n < maxLen) ? n : 0;
 }

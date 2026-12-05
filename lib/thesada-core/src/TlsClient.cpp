@@ -3,6 +3,7 @@
 
 #include "TlsClient.h"
 #include "Log.h"
+#include "tls_policy.h"
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/error.h>
 #include <esp_task_wdt.h>
@@ -171,6 +172,9 @@ int TlsClient::openSession(const char* hostname, bool dialByName, const char* ho
   } while ((rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) &&
            millis() - t0 < _handshakeTimeoutMs);
 
+  // Still waiting when the budget ran out: log a timeout, not WANT_READ.
+  rc = tlsHandshakeResult(rc, MBEDTLS_ERR_SSL_WANT_READ, MBEDTLS_ERR_SSL_WANT_WRITE,
+                          MBEDTLS_ERR_SSL_TIMEOUT);
   _verifyFlags = mbedtls_ssl_get_verify_result(&_ssl);
   if (rc != 0) {
     _lastError = rc;

@@ -304,6 +304,11 @@ host compiler sees the headers as `pio test` does. Both run under
 catch the buffer-over-read class the on-device bench never exercises.
 The gate is the ubuntu apt clang-tidy; a local brew LLVM can differ and
 is advisory, `CLANG_TIDY=/path make tidy` runs a specific one.
+On a pull request CI sets `TIDY_BASE` to the base commit, and clang-tidy
+runs only on the units that include a file changed since the merge base
+(`c++ -MM` with the tidy flags). A change to `.clang-tidy`, the tidy
+script, `platformio.ini`, the Makefile or the CI image and runner script
+runs every unit. Pushes to dev and main always run every unit.
 
 To add a suite: create `test/test_<name>/test_<name>.cpp`, `#include` the
 pure header, write Unity `TEST_ASSERT_*` cases, and wire a `main()` that

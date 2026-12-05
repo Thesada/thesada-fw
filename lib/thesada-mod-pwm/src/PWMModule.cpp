@@ -99,7 +99,7 @@ void PWMModule::onMQTTCommand(const char* payload) {
 }
 
 // Report PWM module status
-void PWMModule::status(ShellOutput out) {
+void PWMModule::status(const ShellOutput& out) {
   JsonObject cfg = Config::get();
   int pin = cfg["pwm"]["pin"] | -1;
   int freq = cfg["pwm"]["frequency_hz"] | 0;

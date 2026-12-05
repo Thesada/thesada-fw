@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include <string.h>
+#include <ArduinoJson.h>
 
 enum ShellMode {
   SHELL_MODE_FULL = 0,   // serial + MQTT CLI (default)
@@ -59,6 +60,20 @@ inline ShellMode shellModeResolve(bool keyPresent, const char* stringValue) {
   if (!keyPresent) return SHELL_MODE_FULL;
   if (!stringValue) return SHELL_MODE_OFF;
   return shellModeParse(stringValue);
+}
+
+// in: the config root. out: its shell.mode, read fresh. An explicit
+// "mode": null is present, so the key is found by walking the section.
+inline ShellMode shellModeOf(JsonVariantConst root) {
+  JsonObjectConst shell = root["shell"].as<JsonObjectConst>();
+  bool present = false;
+  if (!shell.isNull()) {
+    for (JsonPairConst kv : shell) {
+      if (strcmp(kv.key().c_str(), "mode") == 0) { present = true; break; }
+    }
+  }
+  JsonVariantConst v = root["shell"]["mode"];
+  return shellModeResolve(present, v.is<const char*>() ? v.as<const char*>() : nullptr);
 }
 
 // True when the parsed value did not come from a name we know, so the caller

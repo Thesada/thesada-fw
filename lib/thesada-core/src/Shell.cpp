@@ -25,12 +25,14 @@
 #include "http_fetch_policy.h"
 #include "cert_policy.h"
 #include "secret_heap.h"
+#include "secret_cli_policy.h"
+#include "boot_wait_policy.h"
 #include <thesada_config.h>
-#include <mbedtls/platform_util.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <esp_task_wdt.h>
 #include <esp_chip_info.h>
+#include <atomic>
 #include <esp_flash.h>
 #include <esp_system.h>
 #include <esp_app_format.h>
@@ -76,12 +78,12 @@ void Shell::registerCommand(const char* name, const char* help, ShellCommand han
   _commandCount++;
 }
 
-void Shell::fail(ShellOutput out, const char* msg) {
+void Shell::fail(const ShellOutput& out, const char* msg) {
   if (_depth > 0) _failed[_depth - 1] = true;
   out(msg);
 }
 
-ShellResult Shell::execute(const char* line, ShellOutput out) {
+ShellResult Shell::execute(const char* line, const ShellOutput& out) {
   if (!line || strlen(line) == 0) return ShellResult::Ok;
 
   int slot = shellParseSlot(_depth);
@@ -90,6 +92,8 @@ ShellResult Shell::execute(const char* line, ShellOutput out) {
     return ShellResult::Failed;
   }
   char* buf = _parseBuf[slot];
+  // The parse copy can hold a secret.set value, so it is wiped once run.
+  SecretScrub bufScrub(buf, SHELL_LINE_MAX);
   char* argv[SHELL_ARGS_MAX];
   int argc = 0;
   // Name first, then split again the way that command takes its arguments.
@@ -185,6 +189,7 @@ bool Shell::enqueueDeferred(DeferredFn fn) {
 // return, outside the critical section.
 void Shell::loop() {
   char line[DEFERRED_LINE_LEN];
+  SecretScrub lineScrub(line, sizeof(line));
   ShellOutput sink;
   DeferredFn  fn;
   SlotMode    mode = SlotMode::Empty;
@@ -195,6 +200,7 @@ void Shell::loop() {
     mode = slot.mode;
     if (mode == SlotMode::Shell) {
       memcpy(line, slot.line, sizeof(line));
+      secretWipe(slot.line, sizeof(slot.line));
       sink = std::move(slot.sink);
     } else if (mode == SlotMode::Handler) {
       fn = std::move(slot.fn);
@@ -251,6 +257,8 @@ void Shell::pumpConsole() {
         Shell::execute(buf, [](const char* line) { Console::reply(line); });
         Console::endReply();
       }
+      // pos is past a line typed while it ran, the rest held this one.
+      secretWipe(buf + pos, sizeof(buf) - pos);
     } else if (pos < (int)sizeof(buf) - 1) {
       buf[pos++] = c;
     } else {
@@ -259,7 +267,7 @@ void Shell::pumpConsole() {
   }
 }
 
-void Shell::listCommands(ShellOutput out) {
+void Shell::listCommands(const ShellOutput& out) {
   for (int i = 0; i < _commandCount; i++) {
     char line[128];
     snprintf(line, sizeof(line), "  %-16s %s", _commands[i].name, _commands[i].help);
@@ -275,7 +283,7 @@ void Shell::listCommands(ShellOutput out) {
 //
 // Buckets are derived on the fly (no separate registry) - any newly
 // registered cell.* / net.* / etc command shows up automatically.
-void Shell::printHelp(const char* filter, ShellOutput out) {
+void Shell::printHelp(const char* filter, const ShellOutput& out) {
   bool listing = (filter != nullptr && filter[0] != '\0');
 
   if (listing) {
@@ -466,7 +474,7 @@ bool Shell::registerFS(const char* prefix, fs::FS* fs, FSDfFn dfUsed, FSDfFn dfT
   return true;
 }
 
-void Shell::listMounts(ShellOutput out) {
+void Shell::listMounts(const ShellOutput& out) {
   char line[64];
   for (int i = 0; i < _fsMountCount; i++) {
     snprintf(line, sizeof(line), "  [MOUNT] %s", _fsMounts[i].prefix);
@@ -476,7 +484,7 @@ void Shell::listMounts(ShellOutput out) {
 
 // Member function so it can reach the private FSMount registry;
 // cmd_df handles LittleFS inline then calls this.
-void Shell::printRegisteredDf(ShellOutput out) {
+void Shell::printRegisteredDf(const ShellOutput& out) {
   char line[128];
   for (int i = 0; i < _fsMountCount; i++) {
     const FSMount& m = _fsMounts[i];
@@ -502,7 +510,7 @@ bool Shell::pathSafe(const char* path) {
   return pathSafePolicy(path);
 }
 
-static void cmd_ls(int argc, char** argv, ShellOutput out) {
+static void cmd_ls(int argc, char** argv, const ShellOutput& out) {
   const char* path = (argc > 1) ? argv[1] : "/";
   if (!Shell::pathSafe(path)) { out("Invalid path"); return; }
 
@@ -564,7 +572,7 @@ static void cmd_ls(int argc, char** argv, ShellOutput out) {
   }
 }
 
-static void cmd_cat(int argc, char** argv, ShellOutput out) {
+static void cmd_cat(int argc, char** argv, const ShellOutput& out) {
   if (argc < 2) { out("Usage: cat <path>"); return; }
   if (!Shell::pathSafe(argv[1])) { out("Invalid path"); return; }
   FS* fs = resolveFS(argv[1]);
@@ -596,7 +604,7 @@ static void cmd_cat(int argc, char** argv, ShellOutput out) {
 
 // Remove every entry in one directory matching pattern. Reports the count;
 // config.json and ca.crt at the LittleFS root are skipped, never matched away.
-static void _rmGlob(int argc, char** argv, ShellOutput out) {
+static void _rmGlob(int argc, char** argv, const ShellOutput& out) {
   char dir[96], pat[64];
   if (!globSplit(argv[1], dir, sizeof(dir), pat, sizeof(pat))) {
     out("Wildcards are allowed in the last path segment only");
@@ -635,7 +643,7 @@ static void _rmGlob(int argc, char** argv, ShellOutput out) {
   out(msg);
 }
 
-static void cmd_rm(int argc, char** argv, ShellOutput out) {
+static void cmd_rm(int argc, char** argv, const ShellOutput& out) {
   if (argc < 2) { out("Usage: rm <path>"); return; }
   if (!Shell::pathSafe(argv[1])) { out("Invalid path"); return; }
   if (globHasWildcard(argv[1])) { _rmGlob(argc, argv, out); return; }
@@ -655,7 +663,7 @@ static void cmd_rm(int argc, char** argv, ShellOutput out) {
 // fs.append (append) - the open mode is selected from argv[0] so the two
 // commands share one handler. Mirrors the MQTT binary-handler path in
 // MQTTClient::runCli, which already keys the mode off the command name.
-static void cmd_write(int argc, char** argv, ShellOutput out) {
+static void cmd_write(int argc, char** argv, const ShellOutput& out) {
   // fs.write|fs.append <path> <content...>
   if (argc < 3) { out("Usage: write <path> <content...>"); return; }
   if (!Shell::pathSafe(argv[1])) { out("Invalid path"); return; }
@@ -687,7 +695,7 @@ static void cmd_write(int argc, char** argv, ShellOutput out) {
 // The editor's staged save onto /config.json: its bytes go through
 // Config::writeRaw, which keeps stored secrets, then the staged copy goes.
 // in: staged path after stripPrefix, dst as shown. out: false with the reason sent.
-static bool moveStagedConfig(const char* src, const char* dst, ShellOutput out) {
+static bool moveStagedConfig(const char* src, const char* dst, const ShellOutput& out) {
   File f = LittleFS.open(src, "r");
   if (!f || f.isDirectory()) {
     if (f) f.close();
@@ -720,7 +728,7 @@ static bool moveStagedConfig(const char* src, const char* dst, ShellOutput out) 
 // Rename or move a file. Both paths must resolve to one filesystem; rename
 // cannot cross mounts, and the stripped dst would land on the src mount.
 // /config.json takes only the staged save, through the secret-keeping write.
-static void cmd_mv(int argc, char** argv, ShellOutput out) {
+static void cmd_mv(int argc, char** argv, const ShellOutput& out) {
   if (argc < 3) { out("Usage: mv <src> <dst>"); return; }
   if (!Shell::pathSafe(argv[1]) || !Shell::pathSafe(argv[2])) {
     out("Invalid path"); return;
@@ -762,7 +770,7 @@ static void cmd_mv(int argc, char** argv, ShellOutput out) {
 // failure, post-partition-table migration). The previous version divided
 // by total to compute free-percent and panic'ed with IntegerDivideByZero
 // in exactly that case - every branch here guards total == 0.
-static void cmd_df(int argc, char** argv, ShellOutput out) {
+static void cmd_df(int argc, char** argv, const ShellOutput& out) {
   char line[128];
 
   size_t total = LittleFS.totalBytes();
@@ -783,7 +791,7 @@ static void cmd_df(int argc, char** argv, ShellOutput out) {
 // In:  none
 // Out: device_id, pubkey, node_name, factory-provisioned, ap_password state
 //      (never the value), ap_ssid, minting note on rescue builds
-static void cmd_identity_info(int argc, char** argv, ShellOutput out) {
+static void cmd_identity_info(int argc, char** argv, const ShellOutput& out) {
   (void)argc; (void)argv;
   char line[128];
   const char* id  = Identity::deviceId();
@@ -801,6 +809,7 @@ static void cmd_identity_info(int argc, char** argv, ShellOutput out) {
     // Same resolution startFallbackAP uses: Secret first, then config.
     JsonObject cfg = Config::get();
     char pwBuf[Secret::MAX_LEN];
+    SecretScrub pwScrub(pwBuf, sizeof(pwBuf));
     const char* pw = Secret::resolve("ap_password",
                                      cfg["wifi"]["ap_password"] | "",
                                      pwBuf, sizeof(pwBuf));
@@ -817,7 +826,7 @@ static void cmd_identity_info(int argc, char** argv, ShellOutput out) {
 
 // Destroys the keypair. The next boot mints a new one, so anything that
 // trusted the old public key must re-pair.
-static void cmd_identity_reset(int argc, char** argv, ShellOutput out) {
+static void cmd_identity_reset(int argc, char** argv, const ShellOutput& out) {
   if (argc < 2 || strcmp(argv[1], "--yes") != 0) {
     out("Usage: identity.reset --yes  (DESTROYS the device keypair)");
     return;
@@ -832,8 +841,8 @@ static void cmd_identity_reset(int argc, char** argv, ShellOutput out) {
   out(ok ? "identity erased - rebooting to regenerate"
          : "identity erase FAILED");
   if (!ok) return;
-  delay(200);
-  OTAUpdate::plannedRestart();
+  // Deferred so the reply publishes before the reboot.
+  MQTTClient::scheduleReboot("identity_reset");
 }
 
 // Reformat LittleFS - destroys every file. Requires `fs.format --yes` so
@@ -846,7 +855,7 @@ static void cmd_identity_reset(int argc, char** argv, ShellOutput out) {
 //
 // In:  argv[1] must be "--yes"
 // Out: status line, then reboot
-static void cmd_format(int argc, char** argv, ShellOutput out) {
+static void cmd_format(int argc, char** argv, const ShellOutput& out) {
   if (argc < 2 || strcmp(argv[1], "--yes") != 0) {
     out("Usage: fs.format --yes  (DESTROYS every file on LittleFS)");
     return;
@@ -854,8 +863,8 @@ static void cmd_format(int argc, char** argv, ShellOutput out) {
   LittleFS.end();
   bool ok = LittleFS.format();
   out(ok ? "LittleFS reformatted - rebooting" : "LittleFS format FAILED - rebooting anyway");
-  delay(200);
-  OTAUpdate::plannedRestart();
+  // Deferred so the reply publishes. LittleFS stays unmounted until then.
+  MQTTClient::scheduleReboot("fs_format");
 }
 
 // ---------------------------------------------------------------------------
@@ -865,7 +874,7 @@ static void cmd_format(int argc, char** argv, ShellOutput out) {
 // Read a config value by dot-notation key. Supports array indices
 // (e.g. wifi.networks.0.ssid - "0" descends into the JsonArray returned
 // by wifi.networks).
-static void cmd_config_get(int argc, char** argv, ShellOutput out) {
+static void cmd_config_get(int argc, char** argv, const ShellOutput& out) {
   if (argc < 2) { out("Usage: config.get <key>  (dot notation, e.g. wifi.networks.0.ssid)"); return; }
 
   JsonObject cfg = Config::get();
@@ -908,7 +917,7 @@ static void cmd_config_get(int argc, char** argv, ShellOutput out) {
 
 // Set a dotted key (value) or delete it (null) through Config::edit, then reply.
 // A refused path writes nothing. A new prefix waits for a restart.
-static void shellConfigApply(const char* key, const char* value, ShellOutput out) {
+static void shellConfigApply(const char* key, const char* value, const ShellOutput& out) {
   if (!configKeyValid(key)) { Shell::fail(out, "Invalid key (empty segment)"); return; }
   char msg[200];
   bool refused = false;
@@ -928,7 +937,7 @@ static void shellConfigApply(const char* key, const char* value, ShellOutput out
   out(msg);
 }
 
-static void cmd_config_set(int argc, char** argv, ShellOutput out) {
+static void cmd_config_set(int argc, char** argv, const ShellOutput& out) {
   if (argc < 3) { Shell::fail(out, "Usage: config.set <key> <value>"); return; }
   if (!shellFits(argv[1], CONFIG_KEY_MAX)) { Shell::fail(out, "Key too long (max 127 bytes)"); return; }
   // Registered with restFrom 2: argv[2] is the value as typed.
@@ -949,7 +958,7 @@ static void cmd_config_set(int argc, char** argv, ShellOutput out) {
 }
 
 // Write /config.json back through Config::edit and make it live.
-static void cmd_config_save(int argc, char** argv, ShellOutput out) {
+static void cmd_config_save(int argc, char** argv, const ShellOutput& out) {
   if (!Config::edit([](JsonObject) { return true; })) {
     Shell::fail(out, "Failed to write config.json (fs full or file unreadable?)");
     return;
@@ -960,7 +969,7 @@ static void cmd_config_save(int argc, char** argv, ShellOutput out) {
 // Delete a config key. A dotted key removes the member, or nulls an array
 // slot so sibling indices stay. A bare top-level key removes the whole
 // section, the cleanup for a key whose type changed between releases.
-static void cmd_config_del(int argc, char** argv, ShellOutput out) {
+static void cmd_config_del(int argc, char** argv, const ShellOutput& out) {
   if (argc < 2) { Shell::fail(out, "Usage: config.del <key>  (dot notation; bare section name deletes the section)"); return; }
   if (!shellFits(argv[1], CONFIG_KEY_MAX)) { Shell::fail(out, "Key too long (max 127 bytes)"); return; }
   shellConfigApply(argv[1], nullptr, out);
@@ -968,7 +977,7 @@ static void cmd_config_del(int argc, char** argv, ShellOutput out) {
 
 // Reload config from flash. If network-affecting keys changed, reinit MQTT
 // subscriptions and reconnect (reload-or-restart, like systemd).
-static void cmd_config_reload(int argc, char** argv, ShellOutput out) {
+static void cmd_config_reload(int argc, char** argv, const ShellOutput& out) {
   JsonObject oldCfg = Config::get();
   char oldPrefix[Config::TOPIC_PREFIX_CAP], oldBroker[96], oldUser[64], oldPass[64];
   char oldOtaTopic[MQTT_TOPIC_CAP];
@@ -1019,7 +1028,7 @@ static void cmd_config_reload(int argc, char** argv, ShellOutput out) {
   out(msg);
 }
 
-static void cmd_config_dump(int argc, char** argv, ShellOutput out) {
+static void cmd_config_dump(int argc, char** argv, const ShellOutput& out) {
   JsonObject cfg = Config::get();
   String json;
   if (!configMaskedNodeText("", cfg, json, true, secretJsonAllocator())) {
@@ -1033,7 +1042,7 @@ static void cmd_config_dump(int argc, char** argv, ShellOutput out) {
 // Network commands
 // ---------------------------------------------------------------------------
 
-static void cmd_ifconfig(int argc, char** argv, ShellOutput out) {
+static void cmd_ifconfig(int argc, char** argv, const ShellOutput& out) {
   char line[128];
 
   snprintf(line, sizeof(line), "WiFi: %s", WiFiManager::connected() ? "connected" : "disconnected");
@@ -1075,7 +1084,7 @@ static void cmd_ifconfig(int argc, char** argv, ShellOutput out) {
 // Dump visible 2.4 GHz APs: SSID, RSSI, channel, auth. The tool for "device
 // says not-in-range but the network should be there" - a 5 GHz-only or
 // hidden SSID never shows up here, which is the answer.
-static void cmd_wifi_scan(int argc, char** argv, ShellOutput out) {
+static void cmd_wifi_scan(int argc, char** argv, const ShellOutput& out) {
   out("Scanning...");
   // show_hidden=true: a hidden AP beacons with an empty SSID and would
   // otherwise be filtered out - the exact case this command exists to catch.
@@ -1112,7 +1121,7 @@ static void cmd_wifi_scan(int argc, char** argv, ShellOutput out) {
 // WiFi up -> lwIP DNS; WiFi down + cellular up -> modem DNS (AT+CDNSGIP),
 // because with WiFi down lwIP has no default route and WiFi.hostByName
 // would never reach a resolver.
-static void cmd_ping(int argc, char** argv, ShellOutput out) {
+static void cmd_ping(int argc, char** argv, const ShellOutput& out) {
   if (argc < 2) { out("Usage: ping <host>"); return; }
 
   // ESP32 Arduino doesn't have a real ping. Use DNS resolve as a connectivity test.
@@ -1149,7 +1158,7 @@ static void cmd_ping(int argc, char** argv, ShellOutput out) {
   out("No transport up - cannot resolve");
 }
 
-static void cmd_ntp(int argc, char** argv, ShellOutput out) {
+static void cmd_ntp(int argc, char** argv, const ShellOutput& out) {
   char line[128];
 
   if (argc >= 3 && strcmp(argv[1], "set") == 0) {
@@ -1246,7 +1255,7 @@ static void cmd_ntp(int argc, char** argv, ShellOutput out) {
 
 // Prints full subscription table (slot, topic, active) to diagnose
 // dispatch issues - e.g. a cmd_topic that silently stopped firing after reconnect.
-static void cmd_mqtt(int argc, char** argv, ShellOutput out) {
+static void cmd_mqtt(int argc, char** argv, const ShellOutput& out) {
   char line[160];
   snprintf(line, sizeof(line), "MQTT: %s", MQTTClient::connected() ? "connected" : "disconnected");
   out(line);
@@ -1295,9 +1304,14 @@ static void cmd_mqtt(int argc, char** argv, ShellOutput out) {
 // http_fetch_policy.h.
 static const size_t HTTP_URL_MAX = 256;
 
+// One net.http fetch at a time on either transport, held while its job lives.
+static std::atomic<uint32_t> s_httpFetchBusy{0};
+
 // One net.http fetch, heap-allocated by cmd_http and run by httpFetchTask.
 // cmd_http frees it, unless httpJobAbandon handed it to the task.
 struct HttpFetchJob {
+  // Held until the job is freed, by the shell or by the task it was handed to.
+  HttpSlotClaim claim{s_httpFetchBusy};
   // in
   char          url[HTTP_URL_MAX];
   bool          https;
@@ -1426,7 +1440,7 @@ static void httpFetchTask(void* arg) {
 //
 // in:  argv - optional "--insecure", then the URL
 // out: status / length / preview lines via the shell sink
-static void cmd_http(int argc, char** argv, ShellOutput out) {
+static void cmd_http(int argc, char** argv, const ShellOutput& out) {
   if (argc < 2) { out("usage: net.http [--insecure] <url>"); return; }
 
   bool        insecure = false;
@@ -1468,6 +1482,13 @@ static void cmd_http(int argc, char** argv, ShellOutput out) {
 
   HttpFetchJob* job = new (std::nothrow) HttpFetchJob();
   if (!job) { out("net.http: out of memory"); return; }
+  // An abandoned fetch still holds its task and TLS session until its bounds end it.
+  if (!job->claim.held()) {
+    delete job;
+    Log::kvfw("Shell", "shell.http_skipped reason=busy");
+    Shell::fail(out, "net.http: busy, the last fetch is still running");
+    return;
+  }
   strncpy(job->url, url, sizeof(job->url) - 1);
   job->https    = https;
   job->insecure = insecure;
@@ -1580,7 +1601,7 @@ static void cmd_http(int argc, char** argv, ShellOutput out) {
 //   ota.check --force <url>- fetch <url>, install regardless of version
 // Force mode bypasses the isNewer() check so dev iteration doesn't need
 // a FIRMWARE_VERSION bump every cycle.
-static void cmd_ota_check(int argc, char** argv, ShellOutput out) {
+static void cmd_ota_check(int argc, char** argv, const ShellOutput& out) {
   bool force = false;
   const char* url = nullptr;
   for (int i = 1; i < argc; i++) {
@@ -1606,7 +1627,7 @@ static void cmd_ota_check(int argc, char** argv, ShellOutput out) {
 // Print stored mTLS client cert metadata (CN, serial, validity). Never
 // exposes the private key - info-only. No args.
 // in: argc, argv, out. out: prints cert info lines, or "no cert stored"
-static void cmd_cert_info(int argc, char** argv, ShellOutput out) {
+static void cmd_cert_info(int argc, char** argv, const ShellOutput& out) {
   // Check raw NVS existence first so a stored-but-unparseable cert
   // reports "corrupt" instead of "not stored".
   Preferences prefs;
@@ -1649,7 +1670,7 @@ static void cmd_cert_info(int argc, char** argv, ShellOutput out) {
 // Apply a newly-pushed client cert by rebooting onto it, once both halves are
 // stored and the key is the private half of the cert (certApplyVerdict).
 // in: argc, argv, out. out: status line
-static void cmd_cert_apply(int argc, char** argv, ShellOutput out) {
+static void cmd_cert_apply(int argc, char** argv, const ShellOutput& out) {
   const bool stored = MQTTClient::hasClientCert();
   const PairCheck pair = stored ? MQTTClient::checkStoredClientCert() : PairCheck::Invalid;
   switch (certApplyVerdict(stored, pair)) {
@@ -1679,7 +1700,7 @@ static void cmd_cert_apply(int argc, char** argv, ShellOutput out) {
 // Erase stored mTLS cert + key from NVS and reboot into a cert-less boot. The
 // session stays up until then so the reply is published. No cert: no reboot.
 // in: argc, argv, out. out: status line
-static void cmd_cert_clear(int argc, char** argv, ShellOutput out) {
+static void cmd_cert_clear(int argc, char** argv, const ShellOutput& out) {
   bool had = MQTTClient::hasClientCert();
   if (!MQTTClient::clearClientCert()) {
     out("NVS clear failed");
@@ -1695,31 +1716,29 @@ static void cmd_cert_clear(int argc, char** argv, ShellOutput out) {
 
 // Provision a per-device secret into NVS. Fields: mqtt.password,
 // telegram.bot_token, web.password, wifi.ap_password, wifi.password:<ssid>.
-static void cmd_secret_set(int argc, char** argv, ShellOutput out) {
-  if (argc < 3) { out("Usage: secret.set <field> <value>"); return; }
-  String value(argv[2]);  // restFrom 2: the rest of the line as typed
-  if (value.length() >= 2 && value.charAt(0) == '"' &&
-      value.charAt(value.length() - 1) == '"') {
-    // In place: a substring() temporary would free a copy of the secret unwiped.
-    value.remove(value.length() - 1);
-    value.remove(0, 1);
+// A field with a space is quoted: secret.set "wifi.password:My SSID" <value>.
+static void cmd_secret_set(int argc, char** argv, const ShellOutput& out) {
+  char* field = nullptr;
+  char* value = nullptr;
+  // restFrom 1: split in the parse buffer, which execute wipes, so no copy.
+  if (argc < 2 || !secretSplitShellArgs(argv[1], &field, &value)) {
+    out("Usage: secret.set <field> <value>   (quote a field with a space)");
+    return;
   }
-  bool ok = Secret::set(argv[1], value.c_str());
-  // Wipe the plaintext secret from the String's heap buffer before it frees.
-  mbedtls_platform_zeroize((void*)value.c_str(), value.length());
-  if (ok) out("secret stored in NVS");
-  else Shell::fail(out, "unknown field or NVS write failed");
+  bool ok = Secret::set(field, value);
+  if (ok) out(secretSetReply(true, value));
+  else Shell::fail(out, secretSetReply(false, value));
 }
 
 // Erase a secret from NVS; the read site falls back to config.json/empty.
-static void cmd_secret_clear(int argc, char** argv, ShellOutput out) {
+static void cmd_secret_clear(int argc, char** argv, const ShellOutput& out) {
   if (argc < 2) { out("Usage: secret.clear <field>"); return; }
-  out(Secret::clear(argv[1]) ? "secret cleared (falls back to config.json/empty)"
-                             : "unknown field");
+  if (Secret::clear(argv[1])) out(secretClearReply(true));
+  else Shell::fail(out, secretClearReply(false));
 }
 
 // Presence report only - never prints a secret value (write-only contract).
-static void cmd_secret_info(int argc, char** argv, ShellOutput out) {
+static void cmd_secret_info(int argc, char** argv, const ShellOutput& out) {
   const char* scalars[] = { "enroll.claim_code", "mqtt.password", "telegram.bot_token",
                             "web.password", "wifi.ap_password" };
   char line[128];
@@ -1740,7 +1759,7 @@ static void cmd_secret_info(int argc, char** argv, ShellOutput out) {
 
 // Uses the ESP-IDF esp_ota API directly so it works regardless of whether
 // the Arduino Update wrapper has been touched this boot.
-static void cmd_ota_status(int argc, char** argv, ShellOutput out) {
+static void cmd_ota_status(int argc, char** argv, const ShellOutput& out) {
   const esp_partition_t* running = esp_ota_get_running_partition();
   const esp_partition_t* boot    = esp_ota_get_boot_partition();
   const esp_partition_t* next    = esp_ota_get_next_update_partition(NULL);
@@ -1787,7 +1806,7 @@ static void cmd_ota_status(int argc, char** argv, ShellOutput out) {
 }
 
 // No flash reads; safe to call in any state.
-static void cmd_boot_info(int argc, char** argv, ShellOutput out) {
+static void cmd_boot_info(int argc, char** argv, const ShellOutput& out) {
   esp_reset_reason_t reason = esp_reset_reason();
   const char* reasonStr = "unknown";
   switch (reason) {
@@ -1816,7 +1835,7 @@ static void cmd_boot_info(int argc, char** argv, ShellOutput out) {
 }
 
 // Uses esp_partition_next iterator - no hardcoded layout assumptions.
-static void cmd_partitions(int argc, char** argv, ShellOutput out) {
+static void cmd_partitions(int argc, char** argv, const ShellOutput& out) {
   char line[160];
   out("partition table:");
   esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_ANY, ESP_PARTITION_SUBTYPE_ANY, NULL);
@@ -1839,7 +1858,7 @@ static void cmd_partitions(int argc, char** argv, ShellOutput out) {
 
 // All macros evaluated at compile time - confirms runtime build config
 // matches what the firmware was compiled against.
-static void cmd_sdkconfig(int argc, char** argv, ShellOutput out) {
+static void cmd_sdkconfig(int argc, char** argv, const ShellOutput& out) {
   char line[160];
 
 #ifdef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
@@ -1887,7 +1906,9 @@ static void cmd_sdkconfig(int argc, char** argv, ShellOutput out) {
   out(line);
 #endif
 
-  out("runtime esp_task_wdt_init: 30s (from main.cpp)");
+  snprintf(line, sizeof(line), "runtime esp_task_wdt_init: %lus (TASK_WDT_TIMEOUT_MS)",
+           (unsigned long)(TASK_WDT_TIMEOUT_MS / 1000));
+  out(line);
 
 #ifdef CONFIG_PARTITION_TABLE_FILENAME
   snprintf(line, sizeof(line), "CONFIG_PARTITION_TABLE_FILENAME: %s", CONFIG_PARTITION_TABLE_FILENAME);
@@ -1895,7 +1916,7 @@ static void cmd_sdkconfig(int argc, char** argv, ShellOutput out) {
 #endif
 }
 
-static void cmd_chip_info(int argc, char** argv, ShellOutput out) {
+static void cmd_chip_info(int argc, char** argv, const ShellOutput& out) {
   esp_chip_info_t info;
   esp_chip_info(&info);
   char line[160];
@@ -1950,7 +1971,7 @@ static void cmd_chip_info(int argc, char** argv, ShellOutput out) {
 // is exactly one that self-registered via MODULE_REGISTER, so list and status
 // always show the same set (the old hardcoded #ifdef list here drifted and
 // omitted registered modules like HttpServer/ScriptEngine/GNSS).
-static void cmd_module_list(int argc, char** argv, ShellOutput out) {
+static void cmd_module_list(int argc, char** argv, const ShellOutput& out) {
   out("Registered modules ([x] enabled, [ ] disabled by config):");
   for (uint8_t i = 0; i < ModuleRegistry::count(); i++) {
     Module* m = ModuleRegistry::get(i);
@@ -1963,7 +1984,7 @@ static void cmd_module_list(int argc, char** argv, ShellOutput out) {
   }
 }
 
-static void cmd_module_status(int argc, char** argv, ShellOutput out) {
+static void cmd_module_status(int argc, char** argv, const ShellOutput& out) {
   for (uint8_t i = 0; i < ModuleRegistry::count(); i++) {
     Module* m = ModuleRegistry::get(i);
     if (!m) continue;
@@ -2000,13 +2021,13 @@ static void cmd_module_status(int argc, char** argv, ShellOutput out) {
 // System commands
 // ---------------------------------------------------------------------------
 
-static void cmd_restart(int argc, char** argv, ShellOutput out) {
+static void cmd_restart(int argc, char** argv, const ShellOutput& out) {
   out("Restarting...");
-  delay(100);
-  OTAUpdate::plannedRestart();
+  // Deferred so the reply publishes before the reboot.
+  MQTTClient::scheduleReboot("restart");
 }
 
-static void cmd_heap(int argc, char** argv, ShellOutput out) {
+static void cmd_heap(int argc, char** argv, const ShellOutput& out) {
   char line[128];
   snprintf(line, sizeof(line), "Free: %lu B  Min: %lu B  Max alloc: %lu B",
            (unsigned long)ESP.getFreeHeap(),
@@ -2030,7 +2051,7 @@ static void cmd_heap(int argc, char** argv, ShellOutput out) {
 #endif
 }
 
-static void cmd_uptime(int argc, char** argv, ShellOutput out) {
+static void cmd_uptime(int argc, char** argv, const ShellOutput& out) {
   unsigned long s = millis() / 1000;
   char line[48];
   snprintf(line, sizeof(line), "%lud %02lu:%02lu:%02lu",
@@ -2040,7 +2061,7 @@ static void cmd_uptime(int argc, char** argv, ShellOutput out) {
 
 // Device name prints on a second line so scripts that grep `thesada-fw v...`
 // keep working unchanged.
-static void cmd_version(int argc, char** argv, ShellOutput out) {
+static void cmd_version(int argc, char** argv, const ShellOutput& out) {
   char line[96];
   snprintf(line, sizeof(line), "thesada-fw v%s (%s %s)", FIRMWARE_VERSION, __DATE__, __TIME__);
   out(line);
@@ -2056,18 +2077,18 @@ static void cmd_version(int argc, char** argv, ShellOutput out) {
 
 // Collapses dotted commands into category buckets to avoid the multi-screen
 // wall the flat list became as command count grew.
-static void cmd_help(int argc, char** argv, ShellOutput out) {
+static void cmd_help(int argc, char** argv, const ShellOutput& out) {
   Shell::printHelp(argc > 1 ? argv[1] : nullptr, out);
 }
 
 // Modules self-register a read callback in begin(); dispatches by name
 // or iterates all. `sensors all` runs every registered sensor in turn.
-static void cmd_sensors(int argc, char** argv, ShellOutput out) {
+static void cmd_sensors(int argc, char** argv, const ShellOutput& out) {
   if (argc <= 1) {
     char line[96];
     snprintf(line, sizeof(line), "%d sensor(s) registered:", SensorRegistry::count());
     out(line);
-    SensorRegistry::forEach([](const SensorEntry& e, ShellOutput o) {
+    SensorRegistry::forEach([](const SensorEntry& e, const ShellOutput& o) {
       char l[128];
       snprintf(l, sizeof(l), "  %-12s %s%s",
                e.name,
@@ -2080,7 +2101,7 @@ static void cmd_sensors(int argc, char** argv, ShellOutput out) {
   }
 
   if (strcmp(argv[1], "all") == 0) {
-    SensorRegistry::forEach([](const SensorEntry& e, ShellOutput o) {
+    SensorRegistry::forEach([](const SensorEntry& e, const ShellOutput& o) {
       char hdr[64];
       snprintf(hdr, sizeof(hdr), "[%s]", e.name);
       o(hdr);
@@ -2108,7 +2129,7 @@ static void cmd_sensors(int argc, char** argv, ShellOutput out) {
 // Self-test command
 // ---------------------------------------------------------------------------
 
-static void cmd_selftest(int argc, char** argv, ShellOutput out) {
+static void cmd_selftest(int argc, char** argv, const ShellOutput& out) {
   out("=== thesada-fw self-test ===");
   out("");
   char line[128];
@@ -2210,7 +2231,7 @@ static void cmd_selftest(int argc, char** argv, ShellOutput out) {
 // ---------------------------------------------------------------------------
 
 // Get/set the serial console mode. Resets to normal on reboot.
-static void cmd_console_mode(int argc, char** argv, ShellOutput out) {
+static void cmd_console_mode(int argc, char** argv, const ShellOutput& out) {
   if (argc >= 2) {
     if (strcmp(argv[1], "command") == 0) {
       Console::setMode(Console::Mode::Command);
@@ -2268,7 +2289,7 @@ void Shell::registerBuiltins() {
   registerCommand("cert.info",     "Show stored client cert metadata",  cmd_cert_info);
   registerCommand("cert.apply",    "Reconnect MQTT with stored cert",   cmd_cert_apply);
   registerCommand("cert.clear",    "Erase client cert from NVS",        cmd_cert_clear);
-  registerCommand("secret.set",    "Provision a secret into NVS",       cmd_secret_set, 2);
+  registerCommand("secret.set",    "Provision a secret into NVS",       cmd_secret_set, 1);
   registerCommand("secret.info",   "Show which secrets are NVS-backed", cmd_secret_info);
   registerCommand("secret.clear",  "Erase a secret from NVS",           cmd_secret_clear);
   registerCommand("boot.info",     "Last reset reason + uptime",    cmd_boot_info);
@@ -2283,7 +2304,6 @@ void Shell::registerBuiltins() {
   registerCommand("module.status", "Module status overview",        cmd_module_status);
 }
 
-// An explicit "mode": null is present: isNull() alone reads it as absent.
 static bool shellModeKeyPresent() {
   JsonObjectConst shell = Config::get()["shell"].as<JsonObjectConst>();
   if (shell.isNull()) return false;
@@ -2293,18 +2313,33 @@ static bool shellModeKeyPresent() {
   return false;
 }
 
+// Resolved on the main loop at first use and on every config change, read by
+// any task. -1 until the first resolve.
+static std::atomic<int> s_shellMode{-1};
+
+static void shellModeRefresh() {
+  const ShellMode now  = shellModeOf(Config::get());
+  const int       prev = s_shellMode.exchange((int)now);
+  if (prev >= 0 && prev != (int)now) {
+    Log::kvfw("Shell", "shell.mode_changed from=%s to=%s", shellModeName((ShellMode)prev),
+              shellModeName(now));
+  }
+}
+
 ShellMode Shell::mode() {
-  static const ShellMode m = []() {
-    JsonVariantConst v = Config::get()["shell"]["mode"];
-    return shellModeResolve(shellModeKeyPresent(),
-                            v.is<const char*>() ? v.as<const char*>() : nullptr);
-  }();
-  return m;
+  int m = s_shellMode.load();
+  if (m < 0) {
+    shellModeRefresh();
+    m = s_shellMode.load();
+  }
+  return (ShellMode)m;
 }
 
 void Shell::begin() {
   s_consoleTask = xTaskGetCurrentTaskHandle();
   registerBuiltins();
+  shellModeRefresh();
+  if (!Config::onChange(shellModeRefresh)) Log::error("Shell", "shell.mode_hook_failed");
 
   JsonVariantConst modeVal = Config::get()["shell"]["mode"];
   const char* raw = modeVal.is<const char*>() ? modeVal.as<const char*>() : nullptr;

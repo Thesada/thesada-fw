@@ -116,10 +116,14 @@ public:
   // in: reason for the log (static string). out: none.
   static void scheduleCertReboot(const char* reason);
 
-  // out: true once a cert reboot is scheduled; nothing new should start.
+  // Any command that reboots (restart, fs.format, identity.reset) defers the
+  // same way, so its reply publishes first. in: reason (static string).
+  static void scheduleReboot(const char* reason);
+
+  // out: true once a reboot is scheduled; nothing new should start.
   static bool certRebootPending();
 
-  // Restarts once a scheduled cert reboot is due. Called every main-loop
+  // Restarts once a scheduled reboot is due. Called every main-loop
   // tick, whether or not MQTT is enabled. in: none. out: none.
   static void serviceCertReboot();
 
@@ -255,10 +259,6 @@ public:
   static bool          _reinitPending;
 
 private:
-  // Deferred cert reboot latch; see scheduleCertReboot.
-  static bool        _certRebootPending;
-  static uint32_t    _certRebootAtMs;
-  static const char* _certRebootReason;
 
   static constexpr uint32_t RETRY_MIN_MS   = 2000;
   static constexpr uint32_t RETRY_MAX_MS   = 60000;

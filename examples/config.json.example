@@ -119,6 +119,14 @@
     "charge_v":   4.2
   },
 
+  "power": {
+    "ups": {
+      "enabled": false,
+      "pct":     50,
+      "sleep_s": 900
+    }
+  },
+
   "sd": {
     "enabled":     true,
     "mode":        "sdmmc",

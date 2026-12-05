@@ -84,6 +84,63 @@ void test_out_of_range_slot_is_ignored(void) {
   TEST_ASSERT_EQUAL_UINT8(0, s.streak(7));
 }
 
+// --- one stalled send counts once ------------------------------------------------
+
+// The TLS retry every 2 ms is one stalled send: only its first short write counts.
+void test_stalled_send_counts_once(void) {
+  CellSendStall<2> st;
+  TEST_ASSERT_TRUE(st.count(0, 1000));
+  TEST_ASSERT_FALSE(st.count(0, 1002));
+  TEST_ASSERT_FALSE(st.count(0, 1000 + CELL_SEND_STALL_MS - 1));
+}
+
+// A send that lands, or a fresh socket, ends the stall: the next short write counts.
+void test_success_or_reopen_ends_the_stall(void) {
+  CellSendStall<2> st;
+  TEST_ASSERT_TRUE(st.count(0, 1000));
+  st.clear(0);
+  TEST_ASSERT_TRUE(st.count(0, 1002));
+}
+
+// A stall that outlasts the TLS write timeout counts again.
+void test_stall_past_the_window_counts_again(void) {
+  CellSendStall<2> st;
+  TEST_ASSERT_TRUE(st.count(0, 1000));
+  TEST_ASSERT_TRUE(st.count(0, 1000 + CELL_SEND_STALL_MS));
+  TEST_ASSERT_FALSE(st.count(0, 1001 + CELL_SEND_STALL_MS));
+}
+
+// Each slot stalls on its own, and the window holds across the millis() wrap.
+void test_stall_is_per_slot_and_wrap_safe(void) {
+  CellSendStall<2> st;
+  TEST_ASSERT_TRUE(st.count(0, 0xFFFFFFF0u));
+  TEST_ASSERT_TRUE(st.count(1, 0xFFFFFFF0u));
+  TEST_ASSERT_FALSE(st.count(0, 0x10u));
+  st.clear(1);
+  TEST_ASSERT_TRUE(st.count(1, 0x10u));
+  TEST_ASSERT_FALSE(st.count(0, 0x20u));
+}
+
+// A slot past the table is never counted, and clearing it is harmless.
+void test_stall_out_of_range_slot_is_ignored(void) {
+  CellSendStall<2> st;
+  TEST_ASSERT_FALSE(st.count(2, 1000));
+  st.clear(2);
+  TEST_ASSERT_TRUE(st.count(1, 1000));
+}
+
+// Thirty retries of one refused send no longer reach the bearer recycle.
+void test_retried_send_stays_below_the_recycle(void) {
+  CellSendStall<2> st;
+  CellFailStreaks<2> f;
+  uint8_t step = CELL_RECOVER_NONE;
+  for (uint32_t t = 0; t < 30; ++t) {
+    if (st.count(0, 1000 + 2 * t)) step |= f.fail(0);
+  }
+  TEST_ASSERT_EQUAL_UINT8(CELL_RECOVER_NONE, step);
+  TEST_ASSERT_EQUAL_UINT8(1, f.streak(0));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_streak_earns_recycle_at_three_and_reset_at_six);
@@ -94,5 +151,11 @@ int main(int, char**) {
   RUN_TEST(test_success_clears_its_own_slot);
   RUN_TEST(test_reset_clears_every_slot);
   RUN_TEST(test_out_of_range_slot_is_ignored);
+  RUN_TEST(test_stalled_send_counts_once);
+  RUN_TEST(test_success_or_reopen_ends_the_stall);
+  RUN_TEST(test_stall_past_the_window_counts_again);
+  RUN_TEST(test_stall_is_per_slot_and_wrap_safe);
+  RUN_TEST(test_stall_out_of_range_slot_is_ignored);
+  RUN_TEST(test_retried_send_stays_below_the_recycle);
   return UNITY_END();
 }

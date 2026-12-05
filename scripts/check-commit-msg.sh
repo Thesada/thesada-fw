@@ -1,9 +1,9 @@
 #!/bin/sh
 # thesada-fw commit-message lint.
 #
-# Development happens on Forgejo; publish copies commit subjects into the
-# public GitHub release body (it strips #<n> issue refs itself). This scans
-# a single commit message for what must never reach that body:
+# Commit subjects end up in the public release body (issue refs #<n> are
+# stripped there). This scans a single commit message for what must never
+# reach that body:
 #
 #   - internal hostnames             (use example.com in public text)
 #   - RFC1918 IP addresses           10/172.16-31/192.168
