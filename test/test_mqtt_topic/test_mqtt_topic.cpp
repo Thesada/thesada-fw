@@ -148,8 +148,79 @@ void test_ha_legacy_uid_null_arguments(void) {
   TEST_ASSERT_FALSE(haLegacyUid(legacy, 0, "abcdefghij"));
 }
 
+void test_alert_topic_match(void) {
+  TEST_ASSERT_TRUE(mqttTopicIsAlert("thesada/node/alert"));
+  TEST_ASSERT_TRUE(mqttTopicIsAlert("/alert"));
+  TEST_ASSERT_FALSE(mqttTopicIsAlert("thesada/node/alerts"));
+  TEST_ASSERT_FALSE(mqttTopicIsAlert("thesada/node/alert/x"));
+  TEST_ASSERT_FALSE(mqttTopicIsAlert("alert"));
+  TEST_ASSERT_FALSE(mqttTopicIsAlert(""));
+  TEST_ASSERT_FALSE(mqttTopicIsAlert(nullptr));
+}
+
+struct QMsg {
+  char topic[32];
+  char payload[8];
+  bool valid;
+};
+
+static void qput(QMsg* q, unsigned cap, uint8_t& tail, uint8_t& count, const char* topic,
+                 const char* payload) {
+  QMsg& m = q[tail];
+  (void)snprintf(m.topic, sizeof(m.topic), "%s", topic);
+  (void)snprintf(m.payload, sizeof(m.payload), "%s", payload);
+  m.valid = true;
+  tail = (uint8_t)((tail + 1) % cap);
+  ++count;
+}
+
+// A cellular handoff keeps the queued alerts in order across the ring wrap
+// and drops the stale readings, with tail and count matching what is left.
+void test_handoff_keeps_alerts_across_the_wrap(void) {
+  QMsg q[4] = {};
+  uint8_t head = 2, tail = 2, count = 0;
+  qput(q, 4, tail, count, "n/sensor", "s1");
+  qput(q, 4, tail, count, "n/alert", "a1");
+  qput(q, 4, tail, count, "n/sensor", "s2");
+  qput(q, 4, tail, count, "n/alert", "a2");
+  TEST_ASSERT_EQUAL_UINT32(2, mqttQueueKeepAlerts(q, 4, head, tail, count));
+  TEST_ASSERT_EQUAL_UINT8(2, head);
+  TEST_ASSERT_EQUAL_UINT8(2, count);
+  TEST_ASSERT_EQUAL_UINT8(0, tail);
+  TEST_ASSERT_EQUAL_STRING("a1", q[2].payload);
+  TEST_ASSERT_EQUAL_STRING("a2", q[3].payload);
+  TEST_ASSERT_TRUE(q[2].valid && q[3].valid);
+  TEST_ASSERT_FALSE(q[0].valid || q[1].valid);
+  qput(q, 4, tail, count, "n/sensor", "s3");
+  TEST_ASSERT_EQUAL_UINT8(1, tail);
+  TEST_ASSERT_EQUAL_UINT8(3, count);
+}
+
+// Negative control: a queue of readings only empties, an all-alert one stays whole.
+void test_handoff_drops_all_readings_keeps_all_alerts(void) {
+  QMsg q[3] = {};
+  uint8_t head = 0, tail = 0, count = 0;
+  qput(q, 3, tail, count, "n/a", "x");
+  qput(q, 3, tail, count, "n/b", "y");
+  q[1].valid = false;
+  TEST_ASSERT_EQUAL_UINT32(2, mqttQueueKeepAlerts(q, 3, head, tail, count));
+  TEST_ASSERT_EQUAL_UINT8(0, count);
+  TEST_ASSERT_EQUAL_UINT8(0, tail);
+  TEST_ASSERT_FALSE(q[0].valid);
+  qput(q, 3, tail, count, "n/alert", "a1");
+  qput(q, 3, tail, count, "n/alert", "a2");
+  TEST_ASSERT_EQUAL_UINT32(0, mqttQueueKeepAlerts(q, 3, head, tail, count));
+  TEST_ASSERT_EQUAL_UINT8(2, count);
+  TEST_ASSERT_EQUAL_UINT8(2, tail);
+  TEST_ASSERT_EQUAL_UINT32(0, mqttQueueKeepAlerts<QMsg>(nullptr, 3, head, tail, count));
+  TEST_ASSERT_EQUAL_UINT32(0, mqttQueueKeepAlerts(q, 0, head, tail, count));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_alert_topic_match);
+  RUN_TEST(test_handoff_keeps_alerts_across_the_wrap);
+  RUN_TEST(test_handoff_drops_all_readings_keeps_all_alerts);
   RUN_TEST(test_long_prefix_plus_slug_is_refused_not_clipped);
   RUN_TEST(test_topic_that_fills_the_buffer_fits);
   RUN_TEST(test_refusal_clears_a_reused_buffer);

@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <strings.h>
 
 // The shipped default password. A missing or empty web.password resolves to
 // this via the config fallback, and an explicit "" must not authenticate.
@@ -63,4 +64,22 @@ inline bool webAuthBasicAllowed(bool stateChanging, const char* secFetchSite) {
   if (!secFetchSite || !*secFetchSite) return true;
   if (!stateChanging) return true;
   return strcmp(secFetchSite, "cross-site") != 0;
+}
+
+enum WebAuthScheme { WEB_AUTH_NONE = 0, WEB_AUTH_BEARER, WEB_AUTH_BASIC };
+
+// The scheme name is case-insensitive (RFC 9110). in: Authorization value,
+// rest out. out: the scheme, rest set past "<scheme> " or nullptr.
+inline WebAuthScheme webAuthScheme(const char* header, const char** rest) {
+  if (rest) *rest = nullptr;
+  if (!header) return WEB_AUTH_NONE;
+  if (strncasecmp(header, "Bearer ", 7) == 0) {
+    if (rest) *rest = header + 7;
+    return WEB_AUTH_BEARER;
+  }
+  if (strncasecmp(header, "Basic ", 6) == 0) {
+    if (rest) *rest = header + 6;
+    return WEB_AUTH_BASIC;
+  }
+  return WEB_AUTH_NONE;
 }

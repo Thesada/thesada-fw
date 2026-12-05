@@ -85,8 +85,49 @@ void test_sleep_confirms_before_reading_pending(void) {
   TEST_ASSERT_EQUAL_INT(1, FakeOta::tries);
 }
 
+static bool s_reservePending = false;
+static bool s_upsLow = false;
+static bool reserveHold() { return s_reservePending; }
+static bool upsLowHold() { return s_upsLow; }
+
+// A pending reserve power-off or the UPS low cycle keeps the timed sleep off.
+void test_module_hold_keeps_sleep_off(void) {
+  SleepHoldFn holds[SLEEP_HOLDS_MAX] = {};
+  size_t n = 0;
+  TEST_ASSERT_TRUE(sleepHoldAdd(holds, n, SLEEP_HOLDS_MAX, reserveHold));
+  TEST_ASSERT_TRUE(sleepHoldAdd(holds, n, SLEEP_HOLDS_MAX, upsLowHold));
+  s_reservePending = false;
+  s_upsLow = false;
+  TEST_ASSERT_FALSE(sleepHeldByAny(holds, n));
+  s_reservePending = true;
+  TEST_ASSERT_TRUE(sleepHeldByAny(holds, n));
+  s_reservePending = false;
+  s_upsLow = true;
+  TEST_ASSERT_TRUE(sleepHeldByAny(holds, n));
+  s_upsLow = false;
+}
+
+// A hook listed twice takes one slot, a full list refuses, nullptr never lists.
+void test_hold_list_bounds(void) {
+  SleepHoldFn holds[2] = {};
+  size_t n = 0;
+  TEST_ASSERT_FALSE(sleepHoldAdd(holds, n, 2, nullptr));
+  TEST_ASSERT_FALSE(sleepHoldAdd(nullptr, n, 2, reserveHold));
+  TEST_ASSERT_TRUE(sleepHoldAdd(holds, n, 2, reserveHold));
+  TEST_ASSERT_TRUE(sleepHoldAdd(holds, n, 2, reserveHold));
+  TEST_ASSERT_EQUAL_UINT32(1, (uint32_t)n);
+  TEST_ASSERT_TRUE(sleepHoldAdd(holds, n, 2, upsLowHold));
+  TEST_ASSERT_FALSE(sleepHoldAdd(holds, n, 2, []() { return true; }));
+  TEST_ASSERT_EQUAL_UINT32(2, (uint32_t)n);
+  TEST_ASSERT_FALSE(sleepHeldByAny(nullptr, 2));
+  SleepHoldFn gap[1] = {nullptr};
+  TEST_ASSERT_FALSE(sleepHeldByAny(gap, 1));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_module_hold_keeps_sleep_off);
+  RUN_TEST(test_hold_list_bounds);
   RUN_TEST(test_pending_image_holds_sleep_until_the_health_gate);
   RUN_TEST(test_hold_ends_after_the_gate_and_grace);
   RUN_TEST(test_confirmed_image_never_holds_sleep);

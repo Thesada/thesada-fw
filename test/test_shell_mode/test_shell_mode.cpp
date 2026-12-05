@@ -162,7 +162,18 @@ void test_mode_of_reads_the_doc(void) {
   TEST_ASSERT_EQUAL(SHELL_MODE_OFF, shellModeOf(doc.as<JsonVariantConst>()));
   deserializeJson(doc, "{\"shell\":{\"mode\":\"serial-only\"}}");
   TEST_ASSERT_EQUAL(SHELL_MODE_SERIAL_ONLY, shellModeOf(doc.as<JsonVariantConst>()));
-  deserializeJson(doc, "{\"shell\":\"off\"}");
+}
+
+// A "shell" that is set but not an object closes, an explicit null is absent.
+void test_mode_of_non_object_section_closes(void) {
+  JsonDocument doc;
+  deserializeJson(doc, "{\"shell\":\"full\"}");
+  TEST_ASSERT_EQUAL(SHELL_MODE_OFF, shellModeOf(doc.as<JsonVariantConst>()));
+  deserializeJson(doc, "{\"shell\":true}");
+  TEST_ASSERT_EQUAL(SHELL_MODE_OFF, shellModeOf(doc.as<JsonVariantConst>()));
+  deserializeJson(doc, "{\"shell\":[\"full\"]}");
+  TEST_ASSERT_EQUAL(SHELL_MODE_OFF, shellModeOf(doc.as<JsonVariantConst>()));
+  deserializeJson(doc, "{\"shell\":null}");
   TEST_ASSERT_EQUAL(SHELL_MODE_FULL, shellModeOf(doc.as<JsonVariantConst>()));
 }
 
@@ -197,5 +208,6 @@ int main(int, char**) {
   RUN_TEST(test_mode_names_round_trip);
   RUN_TEST(test_mode_of_reads_the_doc);
   RUN_TEST(test_mode_of_follows_a_changed_doc);
+  RUN_TEST(test_mode_of_non_object_section_closes);
   return UNITY_END();
 }

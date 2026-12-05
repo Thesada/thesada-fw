@@ -231,15 +231,8 @@ void Shell::pumpConsole() {
   static char  buf[Shell::DEFERRED_LINE_LEN];
   static int   pos = 0;
   static bool  overflow = false;
-  // Drained, not left to fill the driver buffer: the console still echoes
-  // nothing and the line never reaches execute().
-  if (!shellModeSerialAllowed(mode())) {
-    while (Serial.available()) Serial.read();
-    pos = 0;
-    overflow = false;
-    return;
-  }
-  while (Serial.available()) {
+  // Checked per byte, so a line that narrows the mode stops the rest.
+  while (Serial.available() && shellModeSerialAllowed(mode())) {
     char c = Serial.read();
     if (c == '\n' || c == '\r') {
       buf[pos] = '\0';
@@ -264,6 +257,13 @@ void Shell::pumpConsole() {
     } else {
       overflow = true;
     }
+  }
+  // Drained, not left to fill the driver buffer: the console still echoes
+  // nothing and the line never reaches execute().
+  if (!shellModeSerialAllowed(mode())) {
+    while (Serial.available()) Serial.read();
+    pos = 0;
+    overflow = false;
   }
 }
 
@@ -1535,6 +1535,7 @@ static void cmd_http(int argc, char** argv, const ShellOutput& out) {
       lastTick = millis();
       ++ticks;
     }
+    MQTTClient::serviceCertReboot();
     delay(20);
   }
   Log::kvf("Shell", "shell.http_wait via=%s waited_ms=%u mqtt_ticks=%u loop_stack_free=%u", via,

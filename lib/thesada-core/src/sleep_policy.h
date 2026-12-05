@@ -3,6 +3,7 @@
 // Pure, host-unit-testable.
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 #include "elapsed_policy.h"
 
@@ -40,4 +41,30 @@ inline bool sleepHeldForOtaNow(uint32_t uptimeMs, uint32_t healthMs, bool& pendi
   Ota::confirmIfHealthy();
   pending = Ota::awaitingConfirm();
   return sleepHeldForOta(pending, uptimeMs, healthMs);
+}
+
+// A module that must keep the timed sleep off (a pending power-off, its own
+// sleep cycle) registers one of these. in: none. out: true to stay awake.
+typedef bool (*SleepHoldFn)();
+constexpr size_t SLEEP_HOLDS_MAX = 4;
+
+// in: hold list, its slot count and cap, the hook. out: true once fn is listed,
+// false for nullptr or a full list. A hook already listed is not added twice.
+inline bool sleepHoldAdd(SleepHoldFn* holds, size_t& n, size_t cap, SleepHoldFn fn) {
+  if (!holds || !fn) return false;
+  for (size_t i = 0; i < n; ++i) {
+    if (holds[i] == fn) return true;
+  }
+  if (n >= cap) return false;
+  holds[n++] = fn;
+  return true;
+}
+
+// in: hold list and count. out: true when any listed hook asks to stay awake.
+inline bool sleepHeldByAny(const SleepHoldFn* holds, size_t n) {
+  if (!holds) return false;
+  for (size_t i = 0; i < n; ++i) {
+    if (holds[i] && holds[i]()) return true;
+  }
+  return false;
 }

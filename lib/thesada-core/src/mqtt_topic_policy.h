@@ -4,6 +4,7 @@
 #pragma once
 #include <stdarg.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -64,4 +65,34 @@ inline bool haLegacyUid(char* legacy, size_t cap, const char* uid) {
   memcpy(legacy, uid, cap - 1);
   legacy[cap - 1] = '\0';
   return true;
+}
+
+// in: topic. out: true for one that ends in "/alert", the app alert channel.
+inline bool mqttTopicIsAlert(const char* topic) {
+  static const char kTail[] = "/alert";
+  if (!topic) return false;
+  const size_t n = strlen(topic), t = sizeof(kTail) - 1;
+  return n >= t && strcmp(topic + n - t, kTail) == 0;
+}
+
+// Keep only the valid alert entries of a ring of cap slots, in order, packed
+// from head. Msg: char topic[], bool valid. in: ring, cap, head, tail, count
+// (tail and count updated, head kept). out: entries dropped.
+template <typename Msg>
+inline unsigned mqttQueueKeepAlerts(Msg* q, unsigned cap, uint8_t head, uint8_t& tail,
+                                    uint8_t& count) {
+  if (!q || cap == 0) return 0;
+  unsigned kept = 0;
+  for (unsigned i = 0; i < count; ++i) {
+    Msg& m = q[(head + i) % cap];
+    if (!m.valid || !mqttTopicIsAlert(m.topic)) continue;
+    const unsigned w = (head + kept) % cap;
+    if (&q[w] != &m) q[w] = m;
+    ++kept;
+  }
+  for (unsigned i = kept; i < count; ++i) q[(head + i) % cap].valid = false;
+  const unsigned dropped = count - kept;
+  count = (uint8_t)kept;
+  tail  = (uint8_t)((head + kept) % cap);
+  return dropped;
 }

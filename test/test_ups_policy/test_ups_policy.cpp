@@ -241,8 +241,34 @@ void test_pmu_source_names(void) {
   TEST_ASSERT_NULL(pmuSrcNames(0x05, PMU_ON_SRC_NAMES, nullptr, 0));
 }
 
+// A reserve power-off inside the VBUS debounce still saves battery, so the
+// next boot with VBUS raises power_restored.
+void test_reserve_on_mains_state_saves_battery(void) {
+  UpsState s = {UPS_MAINS, 2};
+  TEST_ASSERT_TRUE(upsReserveOnBattery(ON, s));
+  TEST_ASSERT_EQUAL(UPS_BATTERY, s.power);
+  TEST_ASSERT_EQUAL_UINT8(0, s.disagree);
+  TEST_ASSERT_EQUAL(UPS_EV_RESTORED, feed(ON, s, true, 50, UPS_DEBOUNCE));
+}
+
+// Disabled, battery and low are left alone and need no save.
+void test_reserve_persist_leaves_other_states(void) {
+  UpsState s = {UPS_MAINS, 0};
+  TEST_ASSERT_FALSE(upsReserveOnBattery(upsConfig(false, 50, 900), s));
+  TEST_ASSERT_EQUAL(UPS_MAINS, s.power);
+  s = {UPS_BATTERY, 1};
+  TEST_ASSERT_FALSE(upsReserveOnBattery(ON, s));
+  TEST_ASSERT_EQUAL(UPS_BATTERY, s.power);
+  TEST_ASSERT_EQUAL_UINT8(1, s.disagree);
+  s = {UPS_LOW, 0};
+  TEST_ASSERT_FALSE(upsReserveOnBattery(ON, s));
+  TEST_ASSERT_EQUAL(UPS_LOW, s.power);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_reserve_on_mains_state_saves_battery);
+  RUN_TEST(test_reserve_persist_leaves_other_states);
   RUN_TEST(test_config_defaults_and_bounds);
   RUN_TEST(test_disabled_never_leaves_mains);
   RUN_TEST(test_vbus_loss_debounced_then_one_event);
