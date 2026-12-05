@@ -131,6 +131,58 @@ void test_rollback_session_dials_last_good(void) {
   TEST_ASSERT_FALSE(mqttRollbackSessionLastGood(true, BAD, BAD, nullptr, lg));
 }
 
+// --- mqttCriticalJsonOf -------------------------------------------------------
+
+// The snapshot holds broker, port and user in a fixed order, never the password.
+void test_critical_json_has_no_password(void) {
+  JsonDocument doc;
+  deserializeJson(doc, "{\"password\":\"hunter2\",\"user\":\"u\",\"port\":8883,\"broker\":\"b.example\"}");
+  char out[128];
+  const size_t n = mqttCriticalJsonOf(doc.as<JsonVariantConst>(), out, sizeof(out));
+  TEST_ASSERT_GREATER_THAN(0, n);
+  TEST_ASSERT_EQUAL_STRING("{\"broker\":\"b.example\",\"port\":8883,\"user\":\"u\"}", out);
+  TEST_ASSERT_NULL(strstr(out, "hunter2"));
+  TEST_ASSERT_NULL(strstr(out, "password"));
+}
+
+// A password-only change is no critical change, so it never rolls back.
+void test_password_change_is_not_critical(void) {
+  JsonDocument a, b;
+  deserializeJson(a, "{\"broker\":\"b\",\"port\":1,\"user\":\"u\",\"password\":\"old\"}");
+  deserializeJson(b, "{\"broker\":\"b\",\"port\":1,\"user\":\"u\",\"password\":\"new\"}");
+  char x[96], y[96];
+  TEST_ASSERT_GREATER_THAN(0, mqttCriticalJsonOf(a.as<JsonVariantConst>(), x, sizeof(x)));
+  TEST_ASSERT_GREATER_THAN(0, mqttCriticalJsonOf(b.as<JsonVariantConst>(), y, sizeof(y)));
+  TEST_ASSERT_EQUAL_STRING(x, y);
+  TEST_ASSERT_FALSE(mqttRollbackShould(x, true, y, y));
+}
+
+// Absent keys read as empty, and a buffer too small is 0, never a clipped snapshot.
+void test_critical_json_defaults_and_overflow(void) {
+  JsonDocument doc;
+  char out[64];
+  TEST_ASSERT_GREATER_THAN(0, mqttCriticalJsonOf(doc.as<JsonVariantConst>(), out, sizeof(out)));
+  TEST_ASSERT_EQUAL_STRING("{\"broker\":\"\",\"port\":0,\"user\":\"\"}", out);
+  char tiny[8];
+  TEST_ASSERT_EQUAL(0, mqttCriticalJsonOf(doc.as<JsonVariantConst>(), tiny, sizeof(tiny)));
+}
+
+// An old-format snapshot still holds "password". Same broker, port and user as
+// the live config, it must not read as different, or an unreachable broker
+// rolls back to the same values forever and each rollback resets the budget.
+void test_old_snapshot_with_password_does_not_roll_back(void) {
+  static const char* OLD = "{\"broker\":\"mqtt.thesada.app\",\"port\":8884,\"user\":\"u\",\"password\":\"p\"}";
+  static const char* CUR = "{\"broker\":\"mqtt.thesada.app\",\"port\":8884,\"user\":\"u\"}";
+  TEST_ASSERT_FALSE(mqttRollbackShould(OLD, true, CUR, CUR));
+}
+
+// Negative control: an old snapshot of a different broker still rolls back.
+void test_old_snapshot_of_another_broker_still_rolls_back(void) {
+  static const char* OLD = "{\"broker\":\"mqtt.thesada.app\",\"port\":8884,\"user\":\"u\",\"password\":\"p\"}";
+  static const char* BADC = "{\"broker\":\"bad.invalid\",\"port\":8884,\"user\":\"u\"}";
+  TEST_ASSERT_TRUE(mqttRollbackShould(OLD, true, BADC, BADC));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_no_broker_and_no_snapshot_does_not_dial);
@@ -150,5 +202,10 @@ int main(int, char**) {
   RUN_TEST(test_defrag_reboot_not_on_dns_failure);
   RUN_TEST(test_defrag_reboot_other_gates);
   RUN_TEST(test_rollback_session_dials_last_good);
+  RUN_TEST(test_critical_json_has_no_password);
+  RUN_TEST(test_password_change_is_not_critical);
+  RUN_TEST(test_critical_json_defaults_and_overflow);
+  RUN_TEST(test_old_snapshot_with_password_does_not_roll_back);
+  RUN_TEST(test_old_snapshot_of_another_broker_still_rolls_back);
   return UNITY_END();
 }

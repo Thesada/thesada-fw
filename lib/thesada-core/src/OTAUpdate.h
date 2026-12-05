@@ -77,6 +77,13 @@ public:
   // out: none
   static void triggerCheck(const char* manifestOverride = nullptr, bool force = false);
 
+  // One writer of the global Update object at a time: the pull OTA or the
+  // /ota upload (OTA_OWNER_* in ota_run_policy.h). Any task.
+  // in: who. out: true when who now drives Update.
+  static bool claimUpdate(uint32_t who);
+  // in: who. out: true when who held the claim, which is now free.
+  static bool releaseUpdate(uint32_t who);
+
   // Boot-time check before MQTT/modules load, while heap is still contiguous.
   // If update found, flashes and reboots; otherwise returns immediately.
   //

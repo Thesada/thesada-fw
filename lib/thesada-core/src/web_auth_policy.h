@@ -5,6 +5,8 @@
 // minted before a password reset cannot outlive the reset.
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
+#include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 // The shipped default password. A missing or empty web.password resolves to
@@ -35,9 +37,26 @@ inline bool webAuthMethodChangesState(const char* method) {
 // What the login rate limiter counts. A refusal by policy, or a request that
 // carried no credential at all, is not a guess - counting either lets a
 // foreign page lock the operator out of a device it cannot even read.
+// A body whose chunk 0 already passed auth (chunk0Accepted) is no guess when
+// its token expires before the last byte.
 inline bool webAuthCountsAsGuess(bool allowed, bool basicAllowed,
-                                 bool credentialOffered) {
-  return !allowed && basicAllowed && credentialOffered;
+                                 bool credentialOffered, bool chunk0Accepted = false) {
+  return !allowed && basicAllowed && credentialOffered && !chunk0Accepted;
+}
+
+// in: decoded Basic credential and its length, the configured pair.
+// out: true only for exactly "user:pass". Time depends on the configured
+// pair's length only, never on where the first wrong byte is.
+inline bool webAuthBasicEq(const char* got, size_t gotLen, const char* user, const char* pass) {
+  if (!got || !user || !pass) return false;
+  const size_t ul = strlen(user), pl = strlen(pass), el = ul + 1 + pl;
+  unsigned diff = gotLen != el ? 1u : 0u;
+  for (size_t i = 0; i < el; i++) {
+    const char e = i < ul ? user[i] : i == ul ? ':' : pass[i - ul - 1];
+    const char g = i < gotLen ? got[i] : '\0';
+    diff |= (unsigned)(uint8_t)(e ^ g);
+  }
+  return diff == 0;
 }
 
 inline bool webAuthBasicAllowed(bool stateChanging, const char* secFetchSite) {

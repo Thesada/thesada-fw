@@ -14,7 +14,7 @@ public:
   void loop() override;
   const char* name() override { return "TelegramModule"; }
   const char* configKey() override { return "telegram"; }
-  void status(ShellOutput out) override;
+  void status(const ShellOutput& out) override;
 
   static bool send(const char* message, const char* code = "telegram");
   static bool sendTo(const char* chatId, const char* message);

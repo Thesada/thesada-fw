@@ -25,6 +25,9 @@ public:
   // As writeFile for a file handed over as bytes, kept byte for byte. Refuses
   // anything but one JSON object. out: false if the old file stayed, bytes on disk.
   static bool writeRaw(const char* data, size_t len, size_t* bytes);
+  // Main loop only. A staged doc that adds two wifi networks on one stored
+  // password key is refused and logged as event. out: true when refused.
+  static bool wifiDupRefused(JsonVariantConst staged, const char* event);
   // false on a parse failure, trailing content, a non-object, or a persist
   // failure. Each leaves the live doc and the held boot prefix as they were.
   static bool replace(const char* json);

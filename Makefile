@@ -89,6 +89,10 @@ test-native: ## Unity tests over the pure policy headers and the host-built Lua 
 	$(PIO) test -e $(if $(filter test_lua_stdlibs test_lua_budget_hooks,$(TEST)),native-lua,native) $(if $(TEST),-f $(TEST),)
 	$(if $(TEST),,$(PIO) test -e native-lua)
 
+.PHONY: test-native-lua
+test-native-lua: ## The Lua fork suites alone (CI runs the other native suites once, in coverage)
+	$(PIO) test -e native-lua
+
 .PHONY: test-lua
 test-lua: ## Lua rules harness against the mocked bindings
 	@test -n "$(LUA)" || { echo "test-lua: no lua5.3 or lua on PATH - run make setup-sys"; exit 1; }
@@ -151,5 +155,3 @@ provision: ## First flash of a new board: upload + seed the AP passphrase and cl
 .PHONY: clean
 clean: ## Remove build output: .pio, build/, compile_commands.json
 	rm -rf .pio build compile_commands.json
-
--include .forgejo/publish.mk

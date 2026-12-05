@@ -5,6 +5,7 @@
 #include "config_load_policy.h"
 #include "config_write_policy.h"
 #include "config_schema_policy.h"
+#include "config_wifi_policy.h"
 #include "SecretJson.h"
 #include "secret_heap.h"
 #include <LittleFS.h>
@@ -191,11 +192,22 @@ bool Config::writeFile(JsonVariantConst src, bool pretty, size_t* bytes) {
   return commitTmp(written, expected, bytes);
 }
 
+bool Config::wifiDupRefused(JsonVariantConst staged, const char* event) {
+  int at = -1;
+  if (!configWifiDupNew(staged, _doc.as<JsonVariantConst>(), &at)) return false;
+  Log::kvfe(TAG, "%s reason=duplicate_ssid index=%d action=keep_live", event, at);
+  return true;
+}
+
 bool Config::writeRaw(const char* data, size_t len, size_t* bytes) {
   // A read mask in the values is resolved first, so the file is rewritten whole.
   {
     JsonDocument doc(secretJsonAllocator());
-    switch (configRawWritePlan(doc, data, len)) {
+    const ConfigRawWrite plan = configRawWritePlan(doc, data, len);
+    if (plan != CFG_RAW_NOT_OBJECT && wifiDupRefused(doc.as<JsonVariantConst>(), "config.save_failed")) {
+      return false;
+    }
+    switch (plan) {
       case CFG_RAW_NOT_OBJECT:
         Log::error(TAG, "config.save_failed reason=not_object");
         return false;
@@ -255,6 +267,7 @@ struct LittleFsStageSource {
 
 // Write staged and move it into _doc. in: staged doc, log event. out: false if live stayed.
 bool Config::commit(JsonDocument& staged, const char* event, bool deferPrefix) {
+  if (wifiDupRefused(staged.as<JsonVariantConst>(), event)) return false;
   if (!keepStoredSecrets(staged)) {
     Log::kvfe(TAG, "%s reason=copy_failed action=keep_live", event);
     return false;

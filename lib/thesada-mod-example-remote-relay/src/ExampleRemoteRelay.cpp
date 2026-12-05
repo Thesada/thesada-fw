@@ -33,7 +33,7 @@ void ExampleRemoteRelay::begin() {
   // the MQTT topic <prefix>/cli/relay.set - the module never sees which.
   // argv[0] is the command name, so the first argument is argv[1].
   Shell::registerCommand("relay.set", "on|off|toggle - drive the example relay",
-    [this](int argc, char** argv, ShellOutput out) {
+    [this](int argc, char** argv, const ShellOutput& out) {
       const char* arg = (argc > 1) ? argv[1] : "";
       if      (strcmp(arg, "on") == 0)     set(true);
       else if (strcmp(arg, "off") == 0)    set(false);
@@ -72,7 +72,7 @@ void ExampleRemoteRelay::publishState() {
 
 // One line for `module.status`.
 // in: out sink. out: "pin=<n> state=on|off".
-void ExampleRemoteRelay::status(ShellOutput out) {
+void ExampleRemoteRelay::status(const ShellOutput& out) {
   char line[48];
   snprintf(line, sizeof(line), "pin=%d state=%s", _pin, _on ? "on" : "off");
   out(line);

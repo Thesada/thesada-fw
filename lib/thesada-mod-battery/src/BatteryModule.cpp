@@ -10,6 +10,7 @@
 #include <SensorRegistry.h>
 #include <PowerManager.h>
 #include <ArduinoJson.h>
+#include <json_payload_policy.h>
 #include <ModuleRegistry.h>
 
 static const char* TAG = "Battery";
@@ -26,9 +27,12 @@ void BatteryModule::begin() {
 
   Log::kvf(TAG, "battery.ready interval_s=%lu", (unsigned long)(_intervalMs / 1000));
 
+  // UPS mode asks for one reading per low-battery wake: due on the next loop.
+  EventBus::subscribe("sensors.read", [this](JsonObject) { _lastRead = millis() - _intervalMs; });
+
   // Register under the unified `sensors` CLI. Use `sensors battery`.
   SensorRegistry::add("battery", "voltage, percent, charging state (PMU)",
-    [](ShellOutput out, void* /*ctx*/) {
+    [](const ShellOutput& out, void* /*ctx*/) {
       if (!PowerManager::isPmuOk())         { out("  PMU not available"); return; }
       if (!PowerManager::isBatteryPresent()) { out("  not detected"); return; }
       char line[64];
@@ -68,6 +72,7 @@ void BatteryModule::readAndPublish() {
   doc["voltage_v"]  = present ? (float)(roundf(voltage * 100.0f) / 100.0f) : 0.0f;
   doc["percent"]    = present ? percent : -1;
   doc["charging"]   = charging;
+  doc["vbus"]       = PowerManager::vbusPresent();
 
   // MQTT publish
   JsonObject cfg     = Config::get();
@@ -94,8 +99,12 @@ void BatteryModule::readAndPublish() {
   char topic[MQTT_TOPIC_CAP];
   if (MQTTClient::formatTopic(topic, sizeof(topic), "%s/sensor/battery", prefix)) {
     char payload[128];
-    serializeJson(doc, payload, sizeof(payload));
-    MQTTClient::publish(topic, payload);
+    if (jsonSerializeWhole(doc, payload, sizeof(payload)) > 0) {
+      MQTTClient::publish(topic, payload);
+    } else {
+      Log::kvfw(TAG, "battery.publish_skipped reason=payload_too_large bytes=%u cap=%u",
+                (unsigned)measureJson(doc), (unsigned)sizeof(payload));
+    }
   }
 
   // EventBus - Lua rules read it for low-battery alerts
@@ -111,7 +120,7 @@ void BatteryModule::readAndPublish() {
 }
 
 // Report battery status for module.status command
-void BatteryModule::status(ShellOutput out) {
+void BatteryModule::status(const ShellOutput& out) {
   char line[96];
   snprintf(line, sizeof(line), "pmu=%s  present=%s  %.2fV %d%% %s",
            PowerManager::isPmuOk() ? "ok" : "fail",
@@ -122,7 +131,7 @@ void BatteryModule::status(ShellOutput out) {
 }
 
 // Run battery self-test checks
-void BatteryModule::selftest(ShellOutput out) {
+void BatteryModule::selftest(const ShellOutput& out) {
   if (!PowerManager::isPmuOk()) { out("[WARN] PMU not available"); return; }
   if (PowerManager::isBatteryPresent()) {
     char line[64];

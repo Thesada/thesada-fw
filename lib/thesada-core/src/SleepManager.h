@@ -41,12 +41,22 @@ public:
   // in: none. out: true from the start of the deep-sleep shutdown on.
   static bool shuttingDown();
 
+  // Graceful shutdown now, then deep sleep sleepS (floor 10 s). Main loop only.
+  // in: sleep seconds. out: false while a pending OTA image holds sleep, else no return.
+  static bool sleepNow(uint32_t sleepS);
+
+  // One hook run after the MQTT flush, right before deep sleep (modem rails off).
+  // in: fn or nullptr. out: none.
+  static void onBeforeSleep(void (*fn)());
+
 private:
   static void gracefulShutdown();
+  static bool heldForOta();
 
   static bool     _enabled;
   static bool     _shuttingDown;
   static uint64_t _sleepUs;  // sleep_s past 4294 overflows 32 bits
   static uint32_t _wakeStart;   // millis() at begin
   static uint32_t _wakeSpanMs;  // awake window, wake_s capped (sleep_policy.h)
+  static void   (*_beforeSleep)();
 };

@@ -13,7 +13,7 @@ public:
   const char* name() override { return "CellularModule"; }
   const char* configKey() override { return "cellular"; }
   bool coreModule() override { return true; }  // fallback transport
-  void status(ShellOutput out) override;
+  void status(const ShellOutput& out) override;
 
 private:
   enum class State : uint8_t { STANDBY, ACTIVATING, ACTIVE };

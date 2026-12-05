@@ -6,7 +6,12 @@
 #include "PowerManager.h"
 #include <Config.h>
 #include <Log.h>
+#include <EventBus.h>
 #include <ModuleRegistry.h>
+#include <MQTTClient.h>
+#include <ups_policy.h>
+#include "UpsMode.h"
+#include <ArduinoJson.h>
 
 #include <Wire.h>
 #define XPOWERS_CHIP_AXP2101
@@ -23,6 +28,9 @@ static XPowersPMU _pmu;
 
 bool     PowerManager::_pmuOk      = false;
 
+static PmuReserve _reserve   = {};
+static uint32_t   _resPollAt = 0;
+
 // ---------------------------------------------------------------------------
 
 // Initialize AXP2101 PMU, configure VBUS limits, charging, and ADC channels
@@ -35,6 +43,27 @@ void PowerManager::begin() {
   _pmuOk = _pmu.begin(Wire1, AXP2101_SLAVE_ADDRESS, PMU_SDA, PMU_SCL);
 
   if (_pmuOk) {
+    // Why this boot (REG 0x20) and the last power-off (REG 0x21), raw and by
+    // name. Read before anything clears them.
+    uint8_t onSrc  = _pmu.getPowerOnSource();
+    uint8_t offSrc = _pmu.getPowerOffSource();
+    char onNames[96], offNames[96];
+    Log::kvf(TAG, "power.pmu_boot on_src=0x%02x on=%s off_src=0x%02x off=%s vbus=%d",
+             (unsigned)onSrc, pmuSrcNames(onSrc, PMU_ON_SRC_NAMES, onNames, sizeof(onNames)),
+             (unsigned)offSrc, pmuSrcNames(offSrc, PMU_OFF_SRC_NAMES, offNames, sizeof(offNames)),
+             _pmu.isVbusIn() ? 1 : 0);
+
+    // Keep a cell reserve: fuel-gauge level (REG 0x1A[3:0], an IRQ that
+    // loop() turns into a power-off) and VSYS power-down (REG 0x24[2:0]).
+    uint8_t  oldPct = _pmu.getLowBatShutdownThreshold();
+    uint16_t oldMv  = _pmu.getSysPowerDownVoltage();
+    _pmu.setLowBatShutdownThreshold(PMU_SHUTDOWN_PCT);
+    bool voffOk = _pmu.setSysPowerDownVoltage(PMU_VOFF_MV);
+    Log::kvf(TAG, "power.pmu_reserve shutdown_pct=%u->%u voff_mv=%u->%u ok=%d",
+             (unsigned)oldPct, (unsigned)_pmu.getLowBatShutdownThreshold(),
+             (unsigned)oldMv, (unsigned)_pmu.getSysPowerDownVoltage(), voffOk ? 1 : 0);
+    _pmu.enableIRQ(XPOWERS_AXP2101_WARNING_LEVEL1_IRQ);  // REG 0x40 bit 6
+
     // Accept VBUS from a dumb USB charger (no data lines / D+D- handshake).
     // Values from the official LILYGO T-SIM7080G examples (MIT licence).
     _pmu.setVbusVoltageLimit(XPOWERS_AXP2101_VBUS_VOL_LIM_4V36);
@@ -102,13 +131,75 @@ void PowerManager::begin() {
       _pmu.setChargingLedMode(XPOWERS_CHG_LED_OFF);
     }
   }
+
+  if (_pmuOk) UpsMode::begin();
 }
 
 // ---------------------------------------------------------------------------
 
-// No periodic work - placeholder for future use
+// Publish {"severity","code","message"} on <prefix>/alert, queued while offline.
+void PowerManager::alert(const char* severity, const char* code, const char* message) {
+  JsonDocument doc;
+  doc["severity"] = severity;
+  doc["code"]     = code;
+  doc["message"]  = message;
+  EventBus::publish("alert", doc.as<JsonObject>());
+}
+
+// Flush MQTT, release the IRQ line, then PMU off. Every rail but RTC drops.
+static void reserveShutdown() {
+  Log::kvfw(TAG, "power.reserve_shutdown pct=%d threshold=%u",
+            PowerManager::getPercent(), (unsigned)PMU_SHUTDOWN_PCT);
+  for (int i = 0; i < 20 && MQTTClient::connected(); i++) {
+    MQTTClient::loop();
+    delay(50);
+  }
+  // A held IRQ pin could power the chip straight back on (REG 0x20 bit 1).
+  _pmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
+  _pmu.clearIrqStatus();
+  delay(100);
+  _pmu.shutdown();
+}
+
+// Poll REG 0x48 once a second. in: millis(). out: true while a power-off is pending.
+static bool reservePoll(uint32_t now) {
+  if (now - _resPollAt < UPS_POLL_MS) return _reserve.pending;
+  _resPollAt = now;
+  _pmu.getIrqStatus();
+  const bool irq  = _pmu.isDropWarningLevel1Irq();
+  const bool vbus = _pmu.isVbusIn();
+  const bool was  = _reserve.pending;
+  char msg[96];
+  switch (pmuReserveStep(_reserve, irq, vbus, MQTTClient::connected(), now)) {
+    case PMU_RES_CLEAR:
+      if (was) Log::kvf(TAG, "power.reserve_cancel reason=vbus_back pct=%d", PowerManager::getPercent());
+      _pmu.clearIrqStatus();  // RW1C, holds while SOC stays at the level
+      break;
+    case PMU_RES_ALERT: {
+      int pct = PowerManager::getPercent();
+      Log::kvfw(TAG, "power.reserve_reached pct=%d threshold=%u vbus=0",
+                pct, (unsigned)PMU_SHUTDOWN_PCT);
+      snprintf(msg, sizeof(msg), "Battery reserve reached at %d%%, powering off", pct);
+      PowerManager::alert("crit", "power_reserve_shutdown", msg);
+      JsonDocument doc;
+      EventBus::publish("sensors.read", doc.to<JsonObject>());
+      break;
+    }
+    case PMU_RES_SHUTDOWN:
+      reserveShutdown();
+      break;
+    default:
+      break;
+  }
+  return _reserve.pending;
+}
+
+// Act on the gauge reserve, then the UPS mode poll (no-op unless
+// power.ups.enabled). A pending power-off holds the UPS sleep.
 void PowerManager::loop() {
-  // No periodic work - heartbeat moved to core HeartbeatLED.
+  if (!_pmuOk) return;
+  if (reservePoll(millis())) return;
+  UpsMode::loop();
 }
 
 // Turn the PMU charging LED on
@@ -144,6 +235,12 @@ float PowerManager::getVoltage() {
 int PowerManager::getPercent() {
   if (!_pmuOk || !_pmu.isBatteryConnect()) return -1;
   return (int)_pmu.getBatteryPercent();
+}
+
+// Return true while VBUS (USB-C) is in and good: REG 0x00 bit 5, REG 0x01 bit 3 clear
+bool PowerManager::vbusPresent() {
+  if (!_pmuOk) return false;
+  return _pmu.isVbusIn();
 }
 
 // Return true if the battery is currently charging
@@ -202,6 +299,15 @@ bool PowerManager::resetModem() {
   _pmu.enableBLDO2();
   return true;
 }
+
+// Cut DC3 + BLDO2 so the modem draws nothing through a deep sleep. The next
+// boot's setModemRails() brings it back up from scratch.
+bool PowerManager::modemRailsOff() {
+  if (!_pmuOk) return false;
+  _pmu.disableBLDO2();
+  _pmu.disableDC3();
+  return true;
+}
 #endif // ENABLE_CELLULAR
 
 // Module wrapper for self-registration
@@ -216,15 +322,17 @@ public:
   const char* configKey() override { return "power"; }
   bool coreModule() override { return true; }
   // Report PMU and battery status
-  void status(ShellOutput out) override {
+  void status(const ShellOutput& out) override {
     char line[96];
-    snprintf(line, sizeof(line), "pmu=%s  batt=%s",
+    snprintf(line, sizeof(line), "pmu=%s  batt=%s  vbus=%s  ups=%s",
              PowerManager::isPmuOk() ? "ok" : "fail",
-             PowerManager::isBatteryPresent() ? "yes" : "no");
+             PowerManager::isBatteryPresent() ? "yes" : "no",
+             PowerManager::vbusPresent() ? "yes" : "no",
+             UpsMode::stateName());
     out(line);
   }
   // Run PMU self-test
-  void selftest(ShellOutput out) override {
+  void selftest(const ShellOutput& out) override {
     if (!PowerManager::isPmuOk()) { out("[WARN] PMU not available"); return; }
     out("[PASS] PMU ok");
   }

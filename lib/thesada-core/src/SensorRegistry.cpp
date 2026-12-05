@@ -46,8 +46,8 @@ const SensorEntry* SensorRegistry::find(const char* name) {
   return nullptr;
 }
 
-void SensorRegistry::forEach(void (*visit)(const SensorEntry&, ShellOutput),
-                             ShellOutput out) {
+void SensorRegistry::forEach(void (*visit)(const SensorEntry&, const ShellOutput&),
+                             const ShellOutput& out) {
   for (int i = 0; i < _count; i++) {
     visit(_entries[i], out);
   }

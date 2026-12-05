@@ -16,7 +16,7 @@ public:
   void loop() override;
   const char* name() override { return "ExampleTemperatureMqtt"; }
   const char* configKey() override { return "example_temperature_mqtt"; }
-  void status(ShellOutput out) override;
+  void status(const ShellOutput& out) override;
 
 private:
   void readAndPublish();

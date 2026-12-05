@@ -12,6 +12,7 @@
 #include <alert_payload_policy.h>
 #include <Config.h>
 #include <Secret.h>
+#include <secret_heap.h>
 #include <EventBus.h>
 #include <WiFiManager.h>
 #include <MQTTClient.h>
@@ -53,6 +54,7 @@ void TelegramModule::begin() {
 
   JsonObject cfg    = Config::get();
   char tokenBuf[Secret::MAX_LEN];
+  SecretScrub tokenScrub(tokenBuf, sizeof(tokenBuf));
   const char* token = Secret::resolve("telegram_token", cfg["telegram"]["bot_token"] | "",
                                       tokenBuf, sizeof(tokenBuf));
   JsonVariant chatIds = cfg["telegram"]["chat_ids"];
@@ -225,11 +227,13 @@ bool TelegramModule::_deliverTo(const char* chatId, const char* message) {
 
   JsonObject cfg    = Config::get();
   char tokenBuf[Secret::MAX_LEN];
+  SecretScrub tokenScrub(tokenBuf, sizeof(tokenBuf));
   const char* token = Secret::resolve("telegram_token", cfg["telegram"]["bot_token"] | "",
                                       tokenBuf, sizeof(tokenBuf));
   if (strlen(token) == 0) { Log::warn(TAG, "telegram.send_skipped reason=no_bot_token"); return false; }
 
   char path[112];
+  SecretScrub pathScrub(path, sizeof(path));
   snprintf(path, sizeof(path), "/bot%s/sendMessage", token);
 
   JsonDocument tdoc;
@@ -382,9 +386,10 @@ bool TelegramModule::_enqueue(const char* chatId, const char* message) {
 }
 
 // Report Telegram module status
-void TelegramModule::status(ShellOutput out) {
+void TelegramModule::status(const ShellOutput& out) {
   JsonObject cfg = Config::get();
   char tokenBuf[Secret::MAX_LEN];
+  SecretScrub tokenScrub(tokenBuf, sizeof(tokenBuf));
   const char* token = Secret::resolve("telegram_token", cfg["telegram"]["bot_token"] | "",
                                       tokenBuf, sizeof(tokenBuf));
   JsonArray chatIds = cfg["telegram"]["chat_ids"].as<JsonArray>();

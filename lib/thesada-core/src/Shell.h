@@ -18,7 +18,7 @@ using ShellOutput = std::function<void(const char* line)>;
 // would mangle (binary frames, multi-step responses). Captures own their state.
 using DeferredFn = std::function<void()>;
 
-using ShellCommand = std::function<void(int argc, char** argv, ShellOutput out)>;
+using ShellCommand = std::function<void(int argc, char** argv, const ShellOutput& out)>;
 
 // Result of Shell::writeChecked and Shell::writeRouted. The CONFIG_ values are
 // refusals on the live config file with nothing written.
@@ -57,12 +57,12 @@ public:
   // blocks (SHELL_NEST_MAX); a deeper one is refused.
   // in: command line, output callback.
   // out: Failed on a refused line, an unknown command or a handler fail().
-  static ShellResult execute(const char* line, ShellOutput out);
+  static ShellResult execute(const char* line, const ShellOutput& out);
 
   // Print msg and mark the running command failed, so the transport replies
   // ok:false. Outside execute() it only prints.
   // in: output callback, message. out: none.
-  static void fail(ShellOutput out, const char* msg);
+  static void fail(const ShellOutput& out, const char* msg);
 
   // Stage a command for the main-loop drain. false if the ring is full (caller
   // surfaces "shell busy") or the line does not fit DEFERRED_LINE_LEN, which is
@@ -105,12 +105,12 @@ public:
   // Print one `[MOUNT] <prefix>` line per registered mount; bare `fs.ls`
   // appends these so an operator sees volumes without knowing prefixes.
   // in: output callback. out: none.
-  static void listMounts(ShellOutput out);
+  static void listMounts(const ShellOutput& out);
 
   // Print a df line per mount carrying dfUsed/dfTotal. Member fn so it can
   // reach the private FSMount registry a free command handler cannot.
   // in: output callback. out: none.
-  static void printRegisteredDf(ShellOutput out);
+  static void printRegisteredDf(const ShellOutput& out);
 
   // Resolve a path to its backing filesystem. LittleFS for any unmatched path;
   // never nullptr.
@@ -149,13 +149,13 @@ public:
 
   // Print every registered command name. Backs tab-completion / help listing.
   // in: output callback. out: none.
-  static void listCommands(ShellOutput out);
+  static void listCommands(const ShellOutput& out);
 
   // Help output: empty / nullptr filter prints category buckets plus ungrouped
   // commands; a filter (e.g. "cell") prints every matching command with its
   // help. Groups on the first '.' of dotted names.
   // in: filter, output callback. out: none.
-  static void printHelp(const char* filter, ShellOutput out);
+  static void printHelp(const char* filter, const ShellOutput& out);
 
   // Read Serial and execute newline-terminated lines. The console buffer is a
   // shared singleton (USB-CDC / UART0), so this is safe to call from

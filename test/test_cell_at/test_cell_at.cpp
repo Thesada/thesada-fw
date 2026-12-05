@@ -141,6 +141,29 @@ void test_dnsgip_address_that_does_not_fit_is_refused(void) {
   TEST_ASSERT_EQUAL_STRING("1.2.3.4", ip);
 }
 
+// A wait reads whole lines: OK and the error finals end it, others do not.
+void test_final_code_reads_ok_and_errors(void) {
+  TEST_ASSERT_EQUAL_INT(1, cellFinalCode("OK"));
+  TEST_ASSERT_EQUAL_INT(2, cellFinalCode("ERROR"));
+  TEST_ASSERT_EQUAL_INT(2, cellFinalCode("+CME ERROR: operation not allowed"));
+  TEST_ASSERT_EQUAL_INT(0, cellFinalCode("+APP PDP: 0,ACTIVE"));
+  TEST_ASSERT_EQUAL_INT(0, cellFinalCode("OKAY"));
+  TEST_ASSERT_EQUAL_INT(0, cellFinalCode(""));
+  TEST_ASSERT_EQUAL_INT(0, cellFinalCode(nullptr));
+}
+
+// An OK split across two read slices is still one line, so the wait sees it.
+void test_final_code_survives_a_split_line(void) {
+  CellLine<16> line;
+  const char* first  = "\r\nO";
+  const char* second = "K\r\n";
+  int code = 0;
+  for (const char* p = first; *p; ++p) if (line.feed(*p)) code = cellFinalCode(line.buf);
+  TEST_ASSERT_EQUAL_INT(0, code);
+  for (const char* p = second; *p; ++p) if (line.feed(*p)) code = cellFinalCode(line.buf);
+  TEST_ASSERT_EQUAL_INT(1, code);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_console_inside_a_held_exchange_is_refused_the_bus);
@@ -157,5 +180,7 @@ int main(int, char**) {
   RUN_TEST(test_dnsgip_takes_the_first_address_on_success);
   RUN_TEST(test_dnsgip_failure_or_malformed_resolves_nothing);
   RUN_TEST(test_dnsgip_address_that_does_not_fit_is_refused);
+  RUN_TEST(test_final_code_reads_ok_and_errors);
+  RUN_TEST(test_final_code_survives_a_split_line);
   return UNITY_END();
 }

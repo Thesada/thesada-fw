@@ -11,6 +11,7 @@
 #include <MQTTClient.h>
 #include <Log.h>
 #include <ArduinoJson.h>
+#include <json_payload_policy.h>
 
 static const char* TAG = "GNSS";
 
@@ -121,8 +122,12 @@ void GNSSModule::readAndPublish() {
   char topic[MQTT_TOPIC_CAP];
   if (MQTTClient::formatTopic(topic, sizeof(topic), "%s/sensor/gnss", prefix)) {
     char payload[192];
-    serializeJson(doc, payload, sizeof(payload));
-    MQTTClient::publish(topic, payload);
+    if (jsonSerializeWhole(doc, payload, sizeof(payload)) > 0) {
+      MQTTClient::publish(topic, payload);
+    } else {
+      Log::kvfw(TAG, "gnss.publish_skipped reason=payload_too_large bytes=%u cap=%u",
+                (unsigned)measureJson(doc), (unsigned)sizeof(payload));
+    }
   }
 
   EventBus::publish("gnss", doc.as<JsonObject>());
@@ -136,7 +141,7 @@ void GNSSModule::readAndPublish() {
 }
 
 // Shell: module.status gnss
-void GNSSModule::status(ShellOutput out) {
+void GNSSModule::status(const ShellOutput& out) {
   char line[96];
   snprintf(line, sizeof(line), "  receiver:  %s",
            Cellular::isModemAlive() ? "time-share (off between reads)"

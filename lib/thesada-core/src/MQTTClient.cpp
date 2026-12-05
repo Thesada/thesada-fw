@@ -8,6 +8,7 @@
 #include "Config.h"
 #include "Secret.h"
 #include "cli_payload.h"
+#include "secret_cli_policy.h"
 #include "cli_page_policy.h"
 #include "cli_topics.h"
 #include "mqtt_topic_policy.h"
@@ -18,6 +19,7 @@
 #include "cmd_config_policy.h"
 #include "clock_floor_policy.h"
 #include "temp_guard_policy.h"
+#include "client_call_policy.h"
 #include "EventBus.h"
 #include "WiFiManager.h"
 #include "Log.h"
@@ -27,6 +29,7 @@
 #include "TlsClient.h"
 #include <mbedtls/net_sockets.h>
 #include "Net.h"
+#include "reboot_latch_policy.h"
 #include <WiFi.h>
 #include <LittleFS.h>
 #include <Preferences.h>
@@ -216,10 +219,9 @@ static bool _tlsVerified = false;
 
 // Calls into PubSubClient under way on the loop task. A modem wait inside one
 // can run a console net.http, whose tick() must not re-enter the client.
-static int s_clientCalls = 0;
-struct ClientCall {
-  ClientCall()  { ++s_clientCalls; }
-  ~ClientCall() { --s_clientCalls; }
+static ClientCallCount s_clientCalls;
+struct ClientCall : ClientCallScope {
+  ClientCall() : ClientCallScope(s_clientCalls) {}
 };
 
 static void flushHeldCli();
@@ -245,9 +247,8 @@ uint32_t         MQTTClient::_lastHeapPublishMs = 0;
 uint32_t         MQTTClient::_lastHeapFree      = 0;
 uint32_t         MQTTClient::_lowHeapSinceMs    = 0;
 bool             MQTTClient::_reinitPending     = false;
-bool             MQTTClient::_certRebootPending = false;
-uint32_t         MQTTClient::_certRebootAtMs    = 0;
-const char*      MQTTClient::_certRebootReason  = "";
+// Deferred reboot latch; see scheduleReboot.
+static RebootLatch s_reboot;
 
 char             MQTTClient::_rxRing[MQTTClient::RX_RING_SIZE][96] = {};
 uint32_t         MQTTClient::_rxRingTs[MQTTClient::RX_RING_SIZE]    = {};
@@ -324,7 +325,7 @@ static bool tlsHeldNow() {
 
 bool MQTTClient::yieldTlsHeap(const char* why, uint32_t holdMs) {
   const uint32_t maxAlloc = ESP.getMaxAllocHeap();
-  const TlsYield plan = tlsHeapYieldPlan(_client.connected(), maxAlloc, s_clientCalls > 0);
+  const TlsYield plan = tlsHeapYieldPlan(_client.connected(), maxAlloc, s_clientCalls.busy());
   if (plan == TLS_YIELD_NONE) return false;
   Log::kvfw(TAG, "mqtt.tls_heap_yield by=%s max_alloc=%u hold_ms=%u drop=%d", why ? why : "?",
             (unsigned)maxAlloc, (unsigned)holdMs, plan == TLS_YIELD_DROP ? 1 : 0);
@@ -793,17 +794,10 @@ bool MQTTClient::rollbackDecision(const char* lg, bool haveLg,
   return mqttRollbackShould(lg, haveLg, rbCfg, cur);
 }
 
-// Serialize the connection-critical mqtt keys in a fixed order so two identical
-// configs yield identical strings. out: bytes written (0 on overflow/failure).
+// The connection-critical mqtt keys of the live config, no password
+// (mqttCriticalJsonOf). out: bytes written (0 on overflow/failure).
 static size_t mqttCriticalJson(char* out, size_t maxLen) {
-  JsonObject m = Config::get()["mqtt"];
-  JsonDocument d;
-  d["broker"]   = m["broker"]   | "";
-  d["port"]     = m["port"]     | 0;
-  d["user"]     = m["user"]     | "";
-  d["password"] = m["password"] | "";
-  size_t n = serializeJson(d, out, maxLen);
-  return (n > 0 && n < maxLen) ? n : 0;
+  return mqttCriticalJsonOf(Config::get()["mqtt"].as<JsonVariantConst>(), out, maxLen);
 }
 
 // Snapshot the connection-critical mqtt config as last-good. Writes NVS only
@@ -856,7 +850,7 @@ void MQTTClient::rollbackIfUncommitted() {
     m["broker"]   = String((const char*)(lg["broker"] | ""));
     m["port"]     = lg["port"] | 0;
     m["user"]     = String((const char*)(lg["user"] | ""));
-    m["password"] = String((const char*)(lg["password"] | ""));
+    // The password is not in the snapshot: the live one stays.
     return true;
   });
   if (saved) {
@@ -939,7 +933,9 @@ void MQTTClient::connect() {
   const char* clientId = Identity::nodeName();
   const char* user     = creds["user"] | "";
   char        passwordBuf[Secret::MAX_LEN];
-  const char* password = Secret::resolve("mqtt_password", creds["password"] | "",
+  SecretScrub passwordScrub(passwordBuf, sizeof(passwordBuf));
+  // Never from the snapshot, which holds no password: NVS, then the live config.
+  const char* password = Secret::resolve("mqtt_password", cfg["mqtt"]["password"] | "",
                                          passwordBuf, sizeof(passwordBuf));
   const char* prefix   = cfg["mqtt"]["topic_prefix"] | "thesada/node";
 
@@ -1163,7 +1159,7 @@ void MQTTClient::connect() {
 // PubSubClient::loop() for the keepalive, between module inits and in a
 // blocking shell wait. Inside another call into the client it does nothing.
 void MQTTClient::tick() {
-  if (s_clientCalls > 0) return;
+  if (s_clientCalls.busy()) return;
   ClientCall c;
   if (_client.connected()) {
     _client.loop();
@@ -1655,9 +1651,9 @@ void MQTTClient::runCli(const char* cmd, const char* payload, size_t plen,
 
     // fs.write / fs.append / file.write (legacy alias).
     // Payload: first line = path, remainder = content.
-    if ((strcmp(cmd, "fs.write") == 0 || strcmp(cmd, "file.write") == 0 ||
-         strcmp(cmd, "fs.append") == 0) && payload && plen > 0) {
-      const char* mode = (strcmp(cmd, "fs.append") == 0) ? "a" : "w";
+    if ((cliAuthzCmdEq(cmd, "fs.write") || cliAuthzCmdEq(cmd, "file.write") ||
+         cliAuthzCmdEq(cmd, "fs.append")) && payload && plen > 0) {
+      const char* mode = cliAuthzCmdEq(cmd, "fs.append") ? "a" : "w";
       const char* nl = strchr(payload, '\n');
       JsonDocument resp;
       resp["cmd"] = cmd;
@@ -1721,7 +1717,7 @@ void MQTTClient::runCli(const char* cmd, const char* payload, size_t plen,
 
     // fs.cat chunked: "<path> <offset> <length>" returns a JSON byte range.
     // Without offset+length, falls through to Shell::execute (line-by-line).
-    if (strcmp(cmd, "fs.cat") == 0 && payload && plen > 0) {
+    if (cliAuthzCmdEq(cmd, "fs.cat") && payload && plen > 0) {
       char pbuf[256];
       if (plen >= sizeof(pbuf)) {
         // Reject rather than truncate - a clipped "path off len" would
@@ -1829,7 +1825,7 @@ void MQTTClient::runCli(const char* cmd, const char* payload, size_t plen,
 
     // cert.set: payload = "<type>\n<PEM>" (type: client_cert|client_key).
     // Stored in NVS; survives factory reset. cert.apply reconnects with mTLS.
-    if (strcmp(cmd, "cert.set") == 0 && payload && plen > 0) {
+    if (cliAuthzCmdEq(cmd, "cert.set") && payload && plen > 0) {
       JsonDocument resp;
       resp["cmd"] = cmd;
       if (hasReqId) resp["req_id"] = reqId;
@@ -1892,7 +1888,7 @@ void MQTTClient::runCli(const char* cmd, const char* payload, size_t plen,
 
     // secret.set: payload = "<field>\n<value>". Provisions a per-device secret
     // into NVS so config.json can stay blank. Mirrors cert.set; value zeroized.
-    if (strcmp(cmd, "secret.set") == 0 && payload && plen > 0) {
+    if (cliAuthzCmdEq(cmd, "secret.set") && payload && plen > 0) {
       JsonDocument resp;
       resp["cmd"] = cmd;
       if (hasReqId) resp["req_id"] = reqId;
@@ -1911,19 +1907,18 @@ void MQTTClient::runCli(const char* cmd, const char* payload, size_t plen,
         resp["ok"] = false;
         resp["output"][0] = "value too long";
       } else {
-        char* buf = (char*)malloc(valueLen + 1);
+        char* buf = (char*)secretAlloc(valueLen + 1);
         if (!buf) {
           resp["ok"] = false;
           resp["output"][0] = "malloc failed";
         } else {
-          memcpy(buf, value, valueLen);
-          buf[valueLen] = '\0';
+          const size_t storeLen = secretMqttValueLen(value, valueLen);
+          memcpy(buf, value, storeLen);
+          buf[storeLen] = '\0';
           bool ok = Secret::set(field, buf);
-          mbedtls_platform_zeroize(buf, valueLen + 1);
-          free(buf);
           resp["ok"] = ok;
-          resp["output"][0] = ok ? "secret stored in NVS"
-                                 : "unknown field or NVS write failed";
+          resp["output"][0] = secretSetReply(ok, buf);
+          secretFree(buf);
         }
       }
 
@@ -1936,6 +1931,7 @@ void MQTTClient::runCli(const char* cmd, const char* payload, size_t plen,
     // req_id-only envelopes are also no-arg. Commands needing structured
     // JSON cannot use this path - add them as special cases above.
     char line[SHELL_LINE_MAX];
+    SecretScrub lineScrub(line, sizeof(line));
     bool isEmptyJson =
       payload && plen == 2 && payload[0] == '{' && payload[1] == '}';
     // {"req_id": ...} with no other keys is also a no-arg invocation -
@@ -2645,17 +2641,17 @@ bool MQTTClient::clearClientCert() {
   return true;
 }
 
-void MQTTClient::scheduleCertReboot(const char* reason) {
-  _certRebootReason  = reason;
-  _certRebootAtMs    = millis() + CERT_REBOOT_DELAY_MS;
-  _certRebootPending = true;
+void MQTTClient::scheduleCertReboot(const char* reason) { scheduleReboot(reason); }
+
+void MQTTClient::scheduleReboot(const char* reason) {
+  s_reboot.schedule(millis(), CERT_REBOOT_DELAY_MS, reason);
 }
 
-bool MQTTClient::certRebootPending() { return _certRebootPending; }
+bool MQTTClient::certRebootPending() { return s_reboot.pending; }
 
 void MQTTClient::serviceCertReboot() {
-  if (!_certRebootPending || (int32_t)(millis() - _certRebootAtMs) < 0) return;
-  Log::kvfw(TAG, "mqtt.cert_reboot reason=%s", _certRebootReason);
+  if (!s_reboot.due(millis())) return;
+  Log::kvfw(TAG, "mqtt.deferred_reboot reason=%s", s_reboot.reason);
   delay(100);
   OTAUpdate::plannedRestart();
 }
