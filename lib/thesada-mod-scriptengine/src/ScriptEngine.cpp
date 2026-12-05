@@ -576,7 +576,7 @@ void ScriptEngine::begin() {
 
   // Register Lua shell commands
   Shell::registerCommand("lua.exec", "Execute inline Lua code",
-      [](int argc, char** argv, ShellOutput out) {
+      [](int argc, char** argv, const ShellOutput& out) {
         if (argc < 2) { out("Usage: lua.exec <code>"); return; }
         extern lua_State* gL;
         if (!gL) { out("Lua state not initialized"); return; }
@@ -600,7 +600,7 @@ void ScriptEngine::begin() {
       }, 1);
 
   Shell::registerCommand("lua.load", "Execute a Lua file from LittleFS",
-      [](int argc, char** argv, ShellOutput out) {
+      [](int argc, char** argv, const ShellOutput& out) {
         if (argc < 2) { out("Usage: lua.load <path>"); return; }
         // argv reaches here from serial, WS, HTTP and the MQTT CLI alike, so
         // it gets the same path policy as every other path-taking command.
@@ -633,7 +633,7 @@ void ScriptEngine::begin() {
       });
 
   Shell::registerCommand("lua.reload", "Hot-reload Lua scripts",
-      [](int argc, char** argv, ShellOutput out) {
+      [](int argc, char** argv, const ShellOutput& out) {
         if (!ScriptEngine::reload()) {
           out("Lua reload queued, it runs once the running script returns");
           return;
@@ -732,7 +732,7 @@ public:
   const char* name() override { return "ScriptEngine"; }
   const char* configKey() override { return "lua"; }
   // Check Lua state health
-  void selftest(ShellOutput out) override {
+  void selftest(const ShellOutput& out) override {
     extern lua_State* gL;
     if (gL) { out("[PASS] Lua state active"); }
     else { out("[FAIL] Lua state not initialized"); }

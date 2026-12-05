@@ -48,14 +48,17 @@ void TemperatureModule::begin() {
   Log::kvf(TAG, "temp.ready sensors=%d buses=%d",
            (int)_sensorList.size(), (int)_buses.size());
 
+  // UPS mode asks for one reading per low-battery wake: due on the next loop.
+  EventBus::subscribe("sensors.read", [this](JsonObject) { _lastRead = millis() - _intervalMs; });
+
   SensorRegistry::add("temperature", "DS18B20 1-wire probes",
-    [](ShellOutput out, void* ctx) {
+    [](const ShellOutput& out, void* ctx) {
       static_cast<TemperatureModule*>(ctx)->sensorRead(out);
     }, this, true);
 
   Shell::registerCommand("temp.discover",
     "Re-scan 1-Wire bus for probes, no reboot (temp.discover [--prune])",
-    [this](int argc, char** argv, ShellOutput out) {
+    [this](int argc, char** argv, const ShellOutput& out) {
       discoverCmd(argc, argv, out);
     });
 }
@@ -219,7 +222,7 @@ void TemperatureModule::saveDiscovered() {
 
 // temp.discover [--prune]: re-search the live bus (begin() repopulates the
 // cached device count), add new probes, optionally drop dead ones, persist.
-void TemperatureModule::discoverCmd(int argc, char** argv, ShellOutput out) {
+void TemperatureModule::discoverCmd(int argc, char** argv, const ShellOutput& out) {
   if (_buses.empty()) { out("temperature module not ready"); return; }
 
   bool prune = false;
@@ -404,7 +407,7 @@ void TemperatureModule::addressToStr(DeviceAddress addr, char* out) {
 
 // SensorRegistry read callback. Triggers a conversion, then prints one line
 // per named probe with the latest reading.
-void TemperatureModule::sensorRead(ShellOutput out) {
+void TemperatureModule::sensorRead(const ShellOutput& out) {
   if (_buses.empty() || _sensorList.empty()) { out("  no probes on bus"); return; }
   for (auto& b : _buses) b.sensors->requestTemperatures();
   delay(_conversionMs);
@@ -425,7 +428,7 @@ void TemperatureModule::sensorRead(ShellOutput out) {
 // Report temperature module status from the live sensor list, not config -
 // config is stale after a live temp.discover (saveDiscovered writes the file,
 // not in-memory Config).
-void TemperatureModule::status(ShellOutput out) {
+void TemperatureModule::status(const ShellOutput& out) {
   char pins[40] = {0};
   for (size_t b = 0; b < _buses.size(); b++) {
     char p[8];

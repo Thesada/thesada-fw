@@ -374,6 +374,15 @@ void test_gate_wires_the_secret_field_rule(void) {
                                    "not.a_field w", false));
 }
 
+// runCli's binary-payload cases match names as the gate and Shell::execute do.
+void test_command_names_fold_case_like_the_gate(void) {
+  TEST_ASSERT_TRUE(cliAuthzCmdEq("Secret.Set", "secret.set"));
+  TEST_ASSERT_TRUE(cliAuthzCmdEq("FS.CAT", "fs.cat"));
+  TEST_ASSERT_FALSE(cliAuthzCmdEq("fs.cats", "fs.cat"));
+  TEST_ASSERT_FALSE(cliAuthzCmdEq("fs.ca", "fs.cat"));
+  TEST_ASSERT_FALSE(cliAuthzCmdEq(nullptr, "fs.cat"));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_first_token_exact_match);
@@ -412,5 +421,6 @@ int main(int, char**) {
   RUN_TEST(test_secret_set_holds_the_field_to_the_provisioning_set);
   RUN_TEST(test_secret_set_never_takes_the_claim_code_over_mqtt);
   RUN_TEST(test_gate_wires_the_secret_field_rule);
+  RUN_TEST(test_command_names_fold_case_like_the_gate);
   return UNITY_END();
 }

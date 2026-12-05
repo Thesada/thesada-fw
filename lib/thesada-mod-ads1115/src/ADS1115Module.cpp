@@ -82,8 +82,11 @@ void ADS1115Module::begin() {
   Log::kvf(TAG, "ads.ready devices=%d channels=%d",
            (int)_devices.size(), (int)channelCount());
 
+  // UPS mode asks for one reading per low-battery wake: due on the next loop.
+  EventBus::subscribe("sensors.read", [this](JsonObject) { _lastRead = millis() - _intervalMs; });
+
   SensorRegistry::add("current", "ADS1115 CT channels (RMS current)",
-    [](ShellOutput out, void* ctx) {
+    [](const ShellOutput& out, void* ctx) {
       static_cast<ADS1115Module*>(ctx)->sensorRead(out);
     }, this, true);
 }
@@ -162,7 +165,7 @@ void ADS1115Module::loop() {
 
 // SensorRegistry read callback. One line per channel showing RMS voltage,
 // computed current, and estimated power. Does not publish.
-void ADS1115Module::sensorRead(ShellOutput out) {
+void ADS1115Module::sensorRead(const ShellOutput& out) {
   if (channelCount() == 0) { out("  no channels configured"); return; }
   char line[128];
   for (auto& dev : _devices) {
@@ -332,7 +335,7 @@ ADS1115Mux ADS1115Module::muxFromString(const char* s) {
 }
 
 // Report ADS1115 module status from the runtime device/channel lists.
-void ADS1115Module::status(ShellOutput out) {
+void ADS1115Module::status(const ShellOutput& out) {
   char addrs[48] = {0};
   for (size_t i = 0; i < _devices.size(); i++) {
     char a[10];

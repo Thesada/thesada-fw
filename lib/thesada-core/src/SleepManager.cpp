@@ -23,6 +23,7 @@ bool     SleepManager::_shuttingDown = false;
 uint64_t SleepManager::_sleepUs      = 0;
 uint32_t SleepManager::_wakeStart    = 0;
 uint32_t SleepManager::_wakeSpanMs   = 0;
+void   (*SleepManager::_beforeSleep)() = nullptr;
 
 // Initialize RTC data, read sleep config, and set wake deadline
 void SleepManager::begin() {
@@ -39,7 +40,7 @@ void SleepManager::begin() {
 
   // Register sleep shell command
   Shell::registerCommand("sleep", "Sleep config, boot count",
-      [](int argc, char** argv, ShellOutput out) {
+      [](int argc, char** argv, const ShellOutput& out) {
         char line[80];
         snprintf(line, sizeof(line), "Sleep: %s  boot #%lu",
                  SleepManager::enabled() ? "enabled" : "disabled",
@@ -84,6 +85,12 @@ void SleepManager::loop() {
   if (!_enabled) return;
   if (!sleepWakeDone(millis(), _wakeStart, _wakeSpanMs)) return;
 
+  if (heldForOta()) return;
+  gracefulShutdown();
+}
+
+// True while a pending OTA image still waits for its confirm (sleepHeldForOta)
+bool SleepManager::heldForOta() {
   static bool heldLogged = false;
   bool pending = false;
   if (sleepHeldForOtaNow<OTAUpdate>(millis(), OTA_HEALTH_MIN_MS, pending)) {
@@ -92,11 +99,10 @@ void SleepManager::loop() {
                (unsigned long)((OTA_HEALTH_MIN_MS + SLEEP_OTA_GRACE_MS) / 1000));
       heldLogged = true;
     }
-    return;
+    return true;
   }
   if (pending) Log::kvfw(TAG, "sleep.ota_unconfirmed action=sleep result=rollback_at_wake");
-
-  gracefulShutdown();
+  return false;
 }
 
 // Return whether deep sleep mode is enabled
@@ -123,6 +129,21 @@ bool SleepManager::shuttingDown() {
   return _shuttingDown;
 }
 
+// Sleep for sleepS right away, whatever sleep.enabled says (UPS mode).
+// Held like loop() while a pending OTA image waits for its confirm.
+bool SleepManager::sleepNow(uint32_t sleepS) {
+  if (heldForOta()) return false;
+  if (sleepS < 10) sleepS = 10;
+  _sleepUs = (uint64_t)sleepS * 1000000ULL;
+  gracefulShutdown();
+  return true;
+}
+
+// Register the pre-sleep hook
+void SleepManager::onBeforeSleep(void (*fn)()) {
+  _beforeSleep = fn;
+}
+
 // Flush MQTT, disconnect WiFi, and enter deep sleep
 void SleepManager::gracefulShutdown() {
   _shuttingDown = true;
@@ -147,6 +168,8 @@ void SleepManager::gracefulShutdown() {
   // Disconnect WiFi cleanly.
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
+
+  if (_beforeSleep) _beforeSleep();
 
   // Configure wake source: RTC timer.
   esp_sleep_enable_timer_wakeup(_sleepUs);

@@ -13,6 +13,7 @@
 #include "ap_policy.h"
 #include "Config.h"
 #include "Secret.h"
+#include "secret_heap.h"
 #include "Log.h"
 #include "Watchdog.h"
 #include "boot_wait_policy.h"
@@ -100,6 +101,7 @@ void WiFiManager::scanAndConnect() {
   // console, and a config.set there rebuilds the doc they came from.
   struct Candidate { char ssid[33]; char password[Secret::MAX_LEN]; int32_t rssi; };
   Candidate candidates[8];
+  SecretScrub candidatesScrub(candidates, sizeof(candidates));
   uint8_t   count = 0;
 
   for (JsonObject net : networks) {
@@ -148,6 +150,7 @@ void WiFiManager::scanAndConnect() {
         Candidate tmp  = candidates[i];
         candidates[i]  = candidates[j];
         candidates[j]  = tmp;
+        secretWipe(&tmp, sizeof(tmp));
       }
     }
   }
@@ -239,6 +242,7 @@ void WiFiManager::startFallbackAP() {
   JsonObject  cfg      = Config::get();
   const char* name     = Identity::nodeName();
   char        apPassBuf[Secret::MAX_LEN];
+  SecretScrub apPassScrub(apPassBuf, sizeof(apPassBuf));
   const char* apPass   = Secret::resolve("ap_password", cfg["wifi"]["ap_password"] | "",
                                          apPassBuf, sizeof(apPassBuf));
   _apTimeoutMs         = (uint32_t)(cfg["wifi"]["ap_timeout_s"] | 300) * 1000UL;

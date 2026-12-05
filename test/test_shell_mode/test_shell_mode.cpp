@@ -1,6 +1,7 @@
 // Host-native unit tests for shell_mode_policy.h (headless command surface).
 // SPDX-License-Identifier: GPL-3.0-only
 #include <unity.h>
+#include <ArduinoJson.h>
 #include "shell_mode_policy.h"
 
 void setUp(void) {}
@@ -147,6 +148,33 @@ void test_full_opens_every_http_surface(void) {
   TEST_ASSERT_TRUE(shellModeHttpSurfaceAllowed(SHELL_MODE_FULL, HTTP_SURFACE_TERMINAL));
 }
 
+// --- shellModeOf: read from the live doc each time ---------------------------
+
+// Absent key or section is full, a present non-string closes, names parse.
+void test_mode_of_reads_the_doc(void) {
+  JsonDocument doc;
+  TEST_ASSERT_EQUAL(SHELL_MODE_FULL, shellModeOf(doc.as<JsonVariantConst>()));
+  deserializeJson(doc, "{\"shell\":{}}");
+  TEST_ASSERT_EQUAL(SHELL_MODE_FULL, shellModeOf(doc.as<JsonVariantConst>()));
+  deserializeJson(doc, "{\"shell\":{\"mode\":null}}");
+  TEST_ASSERT_EQUAL(SHELL_MODE_OFF, shellModeOf(doc.as<JsonVariantConst>()));
+  deserializeJson(doc, "{\"shell\":{\"mode\":3}}");
+  TEST_ASSERT_EQUAL(SHELL_MODE_OFF, shellModeOf(doc.as<JsonVariantConst>()));
+  deserializeJson(doc, "{\"shell\":{\"mode\":\"serial-only\"}}");
+  TEST_ASSERT_EQUAL(SHELL_MODE_SERIAL_ONLY, shellModeOf(doc.as<JsonVariantConst>()));
+  deserializeJson(doc, "{\"shell\":\"off\"}");
+  TEST_ASSERT_EQUAL(SHELL_MODE_FULL, shellModeOf(doc.as<JsonVariantConst>()));
+}
+
+// A config.set shell.mode off plus reload is read on the next resolve, not latched.
+void test_mode_of_follows_a_changed_doc(void) {
+  JsonDocument doc;
+  deserializeJson(doc, "{\"shell\":{\"mode\":\"full\"}}");
+  TEST_ASSERT_EQUAL(SHELL_MODE_FULL, shellModeOf(doc.as<JsonVariantConst>()));
+  doc["shell"]["mode"] = "off";
+  TEST_ASSERT_EQUAL(SHELL_MODE_OFF, shellModeOf(doc.as<JsonVariantConst>()));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_each_mode_name_parses);
@@ -167,5 +195,7 @@ int main(int, char**) {
   RUN_TEST(test_full_opens_every_http_surface);
   RUN_TEST(test_present_empty_or_null_resolves_off);
   RUN_TEST(test_mode_names_round_trip);
+  RUN_TEST(test_mode_of_reads_the_doc);
+  RUN_TEST(test_mode_of_follows_a_changed_doc);
   return UNITY_END();
 }

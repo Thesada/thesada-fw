@@ -5,6 +5,7 @@
 //   - VBUS power path (accept dumb USB chargers and solar input)
 //   - TS pin and charging configuration
 //   - Battery voltage/percent/charging state via onboard ADC
+//   - Gauge reserve: PMU off on the REG 0x48 bit 6 IRQ while on battery
 //   - CHGLED heartbeat pulse (optional, device.heartbeat_s in config)
 //
 // Uses Wire1 (SDA=15, SCL=7) - does not share state with Wire (ADS1115).
@@ -29,6 +30,10 @@ public:
   static float getVoltage();   // V, 0.0 if not detected
   static int   getPercent();   // 0-100, or -1 if not detected
   static bool  isCharging();
+  static bool  vbusPresent();  // USB-C VBUS in and good (mains for UPS mode)
+
+  // Publish {"severity","code","message"} on <prefix>/alert, queued while offline.
+  static void alert(const char* severity, const char* code, const char* message);
 
   // LED control - called by HeartbeatLED (core) when PMU is available.
   static void ledOn();
@@ -50,6 +55,9 @@ public:
   // Caller is responsible for re-pulsing PWRKEY and re-establishing the
   // modem session afterwards.
   static bool resetModem();
+
+  // Drop DC3 + BLDO2 and leave them off, for deep sleep (UPS mode).
+  static bool modemRailsOff();
 #endif // ENABLE_CELLULAR
 
 private:

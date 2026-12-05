@@ -41,6 +41,10 @@
 #include <web_snapshot_policy.h>
 #include <shell_mode_policy.h>
 #include <glob_policy.h>
+#include <deferred_reply_policy.h>
+#include <json_payload_policy.h>
+#include <ota_run_policy.h>
+#include <mbedtls/base64.h>
 #include <string.h>
 #include <atomic>
 
@@ -237,7 +241,7 @@ static bool _sendCredLocked(AsyncWebServerRequest* req, WebCredState st) {
 // guessed, when given, reports whether a credential was actually offered and
 // wrong - the login rate limiter must count only those.
 static bool _checkAuth(AsyncWebServerRequest* req, bool hasSideEffect = false,
-                       bool* guessed = nullptr) {
+                       bool* guessed = nullptr, bool chunk0Accepted = false) {
   if (guessed) *guessed = false;
   char webUser[WEB_SNAP_USER_CAP];
   char passBuf[Secret::MAX_LEN];
@@ -263,6 +267,10 @@ static bool _checkAuth(AsyncWebServerRequest* req, bool hasSideEffect = false,
   bool bearerValid   = false;
   bool bearerOffered = false;
   bool basicOffered  = false;
+  // Basic decoded here, compared in constant time below. 3/4 of the header fits.
+  unsigned char basicBuf[(WEB_SNAP_USER_CAP + Secret::MAX_LEN) * 2];
+  size_t        basicLen = 0;
+  bool          basicDecoded = false;
   if (req->hasHeader("Authorization")) {
     const String& authHeader = req->header("Authorization");
     if (authHeader.startsWith("Bearer ")) {
@@ -270,6 +278,9 @@ static bool _checkAuth(AsyncWebServerRequest* req, bool hasSideEffect = false,
       bearerValid = _validateToken(authHeader.substring(7).c_str());
     } else if (authHeader.startsWith("Basic ")) {
       basicOffered = true;
+      const char* b64 = authHeader.c_str() + 6;
+      basicDecoded = mbedtls_base64_decode(basicBuf, sizeof(basicBuf), &basicLen,
+                                           (const unsigned char*)b64, strlen(b64)) == 0;
     }
   }
   // Cached Basic creds ride a cross-site request; Bearer cannot (see
@@ -287,26 +298,31 @@ static bool _checkAuth(AsyncWebServerRequest* req, bool hasSideEffect = false,
   }
 
   // Skip the Basic check when Bearer already verified (or a veto decides).
-  const bool basicOk = !passIsDefault && !bearerValid && basicAllowed &&
-                       req->authenticate(webUser, webPass);
+  const bool basicOk = !passIsDefault && !bearerValid && basicAllowed && basicDecoded &&
+                       webAuthBasicEq((const char*)basicBuf, basicLen, webUser, webPass);
   mbedtls_platform_zeroize(passBuf, sizeof(passBuf));
+  mbedtls_platform_zeroize(basicBuf, sizeof(basicBuf));
   const bool allowed = webAuthAllowed(passIsDefault, bearerValid, basicOk);
   // A policy veto is not a wrong guess: the right credential gets it too.
   if (guessed) {
     *guessed = webAuthCountsAsGuess(allowed, basicAllowed && !passIsDefault,
-                                    basicOffered || bearerOffered);
+                                    basicOffered || bearerOffered, chunk0Accepted);
   }
   return allowed;
 }
 
 enum RouteAuth { ROUTE_AUTH_OK, ROUTE_AUTH_DENIED, ROUTE_AUTH_LOCKED };
+// The /ota chunk-0 marker when auth passed but Update has another owner.
+static const uint8_t OTA_MARK_BUSY = 0xB0;
 
 // Every route handler authenticates here: lockout first, one count per offered wrong credential.
-static RouteAuth _authCounted(AsyncWebServerRequest* req, bool hasSideEffect = false) {
+// chunk0Accepted: a body whose first chunk passed, re-checked at completion, counts no guess.
+static RouteAuth _authCounted(AsyncWebServerRequest* req, bool hasSideEffect = false,
+                              bool chunk0Accepted = false) {
   const String ip = req->client()->remoteIP().toString();
   if (!_rlAllow(ip)) return ROUTE_AUTH_LOCKED;
   bool guessed = false;
-  if (!_checkAuth(req, hasSideEffect, &guessed)) {
+  if (!_checkAuth(req, hasSideEffect, &guessed, chunk0Accepted)) {
     if (guessed) _rlFail(ip);
     return ROUTE_AUTH_DENIED;
   }
@@ -366,7 +382,8 @@ static void _replyDenied(AsyncWebServerRequest* req, bool locked) {
 static const char* _bodyOrReply(AsyncWebServerRequest* req, size_t maxBytes) {
   const HttpBody* b = (const HttpBody*)req->_tempObject;
   if (b && b->denied) { _replyDenied(req, b->locked); return nullptr; }
-  const RouteAuth a = _authCounted(req);
+  // A buffer exists only after chunk 0 passed auth.
+  const RouteAuth a = _authCounted(req, false, /*chunk0Accepted=*/b != nullptr);
   if (a == ROUTE_AUTH_LOCKED) {
     req->send(429, "application/json", "{\"ok\":false,\"error\":\"Too many attempts - wait 30s\"}");
     return nullptr;
@@ -447,45 +464,103 @@ static bool _fileWriteAtomic(bool lfs, const char* path, const char* data, size_
   return true;
 }
 
-// Parse-check a config body, then write the file only (tmp + rename) on the
-// main loop task. Replies on failure. out: bytes on disk, 0 if nothing landed.
-static size_t _configWriteOrReply(AsyncWebServerRequest* req, const char* body, bool restart) {
+// Ceiling for a deferred reply. The job still runs after a 504.
+static constexpr uint32_t DEFERRED_REPLY_CEILING_MS = 5000;
+
+// Reply a loop-task job fills in, then hands over with deferredPublish.
+struct DeferredReply {
+  DeferredState state;
+  uint64_t      queuedMs = 0;
+  int           code     = 500;
+  String        body;
+  const char*   timeoutBody = "";
+};
+
+// Sends the job's reply from async_tcp's own poll (500 ms tick), or a 504 past
+// the ceiling, so no handler waits for the loop and the request stays on async_tcp.
+class DeferredResponse : public AsyncWebServerResponse {
+ public:
+  explicit DeferredResponse(std::shared_ptr<DeferredReply> r) : _r(std::move(r)) {}
+  ~DeferredResponse() override { delete _inner; }
+  bool _sourceValid() const override { return true; }
+  bool _started() const override { return _inner && _inner->_started(); }
+  bool _finished() const override { return _inner ? _inner->_finished() : _state == RESPONSE_FAILED; }
+  bool _failed() const override { return _inner ? _inner->_failed() : _state == RESPONSE_FAILED; }
+  void _respond(AsyncWebServerRequest* req) override { _poll(req); }
+  size_t _ack(AsyncWebServerRequest* req, size_t len, uint32_t time) override {
+    if (_inner) return _inner->_ack(req, len, time);
+    _poll(req);
+    return 0;
+  }
+
+ private:
+  void _poll(AsyncWebServerRequest* req) {
+    if (_state == RESPONSE_FAILED) return;
+    switch (deferredPoll(_r->state, (uint32_t)(_uptimeMs() - _r->queuedMs), DEFERRED_REPLY_CEILING_MS)) {
+      case DEFERRED_WAIT:
+        return;
+      case DEFERRED_SEND_RESULT:
+        _inner = new (std::nothrow) AsyncBasicResponse(_r->code, "application/json", _r->body);
+        break;
+      case DEFERRED_SEND_TIMEOUT:
+        _inner = new (std::nothrow) AsyncBasicResponse(504, "application/json", _r->timeoutBody);
+        break;
+    }
+    if (!_inner) { _state = RESPONSE_FAILED; return; }
+    _inner->_respond(req);
+  }
+
+  std::shared_ptr<DeferredReply> _r;
+  AsyncBasicResponse*            _inner = nullptr;
+};
+
+// Queue job on the main loop and answer from the reply it publishes.
+// in: request, the reply job fills, job. Replies 503 when the ring is full.
+static void _replyDeferred(AsyncWebServerRequest* req, const std::shared_ptr<DeferredReply>& reply, DeferredFn job) {
+  reply->queuedMs = _uptimeMs();
+  DeferredResponse* resp = new (std::nothrow) DeferredResponse(reply);
+  if (!resp || !Shell::enqueueDeferred(std::move(job))) {
+    delete resp;
+    req->send(503, "application/json", "{\"ok\":false,\"error\":\"shell busy\"}");
+    return;
+  }
+  req->send(resp);
+}
+
+// Parse-check a config body, then write the file (tmp + rename) on the loop
+// task. in: request, body, restart after a write, /api/file route (bytes reply).
+static void _configWriteOrReply(AsyncWebServerRequest* req, const char* body, bool restart, bool fileRoute) {
   // One config cap for every route, /api/file buffers up to the file cap.
   if (req->contentLength() > CONFIG_FILE_MAX) {
     req->send(413, "application/json", "{\"ok\":false,\"error\":\"config larger than 16 KB\"}");
-    return 0;
+    return;
   }
   auto doc = std::make_shared<JsonDocument>();
   // The whole body: content after the object is refused, not dropped.
   if (!configParseObjectBytes(*doc, body, req->contentLength())) {
     req->send(400, "application/json", "{\"ok\":false,\"error\":\"config must be a JSON object\"}");
-    return 0;
+    return;
   }
-  auto done  = std::make_shared<std::atomic<bool>>(false);
-  auto bytes = std::make_shared<size_t>(0);
-  bool queued = Shell::enqueueDeferred([doc, done, bytes, restart]() {
+  auto reply = std::make_shared<DeferredReply>();
+  reply->timeoutBody = "{\"ok\":false,\"error\":\"config write timeout, result unknown\"}";
+  _replyDeferred(req, reply, [doc, reply, restart, fileRoute]() {
     // An editor save of a masked read keeps the stored secrets.
-    bool ok = Config::keepStoredSecrets(*doc) && Config::writeFile(doc->as<JsonVariantConst>(), true, bytes.get());
-    if (!ok) *bytes = 0;
-    // Set here, not after the wait, so a 504 still restarts into what landed.
+    size_t bytes = 0;
+    if (Config::wifiDupRefused(doc->as<JsonVariantConst>(), "web.config_write_failed")) {
+      reply->code = 400;
+      reply->body = "{\"ok\":false,\"error\":\"two wifi networks share one SSID, nothing written\"}";
+      deferredPublish(reply->state);
+      return;
+    }
+    bool ok = Config::keepStoredSecrets(*doc) && Config::writeFile(doc->as<JsonVariantConst>(), true, &bytes);
+    if (!ok) bytes = 0;
+    char msg[64];
+    reply->code = configWriteReply(fileRoute, bytes, msg, sizeof(msg));
+    reply->body = msg;
+    deferredPublish(reply->state);
+    // Also after a 504, so the restart runs into what landed.
     if (ok && restart) _restartPending = true;
-    *done = true;
   });
-  if (!queued) {
-    req->send(503, "application/json", "{\"ok\":false,\"error\":\"shell busy\"}");
-    return 0;
-  }
-  // Same 5 s spin-yield as /api/cmd while the main loop drains the ring.
-  for (uint32_t i = 0; i < 1000 && !*done; i++) delay(5);
-  if (!*done) {
-    req->send(504, "application/json", "{\"ok\":false,\"error\":\"config write timeout, result unknown\"}");
-    return 0;
-  }
-  if (*bytes == 0) {
-    req->send(500, "application/json", "{\"ok\":false,\"error\":\"config write failed\"}");
-    return 0;
-  }
-  return *bytes;
 }
 
 // A file the mask policy covers is answered here: masked text, or 403.
@@ -594,7 +669,8 @@ void HttpServer::loop() {
   _ws.cleanupClients();  // required by ESPAsyncWebServer 3.x to drain the WS send queue
   if (_restartPending) {
     Log::info(TAG, "web.restart reason=api_request");
-    delay(500);
+    // A deferred reply leaves on async_tcp's next poll, up to 500 ms away.
+    delay(1000);
     OTAUpdate::plannedRestart();
   }
 }
@@ -945,8 +1021,7 @@ void HttpServer::setupRoutes() {
   cfgHandler->onRequest([](AsyncWebServerRequest* req) {
     const char* body = _bodyOrReply(req, CONFIG_FILE_MAX);
     if (!body) return;
-    if (_configWriteOrReply(req, body, /*restart=*/true) == 0) return;
-    req->send(200, "application/json", "{\"ok\":true}");
+    _configWriteOrReply(req, body, /*restart=*/true, /*fileRoute=*/false);
   });
   server.addHandler(cfgHandler);
 
@@ -1027,24 +1102,14 @@ void HttpServer::setupRoutes() {
       return;
     }
 
-    // Dispatch through the Shell deferred ring so the actual Shell::execute
-    // runs on the main-loop task instead of inside the AsyncTCP onRequest
-    // callback. The async task stack is sized for WS-frame dispatch only -
-    // any shell command that reaches LittleFS / MQTT / TLS / Lua exec can
-    // overflow it from here (same risk that motivated the earlier WS
-    // dispatch refactor).
-    //
-    // Shared state: output buffer + done flag carried by shared_ptr so the
-    // capture survives this callback's return. Done flag flips after the
-    // ring drains the lambda - on the AsyncTCP task we spin-poll with
-    // delay() yielding to other tasks (including main, which is the one
-    // doing the drain) until either done flips or the timeout expires.
-    auto output = std::make_shared<String>("[");
-    auto first  = std::make_shared<bool>(true);
-    auto done   = std::make_shared<std::atomic<bool>>(false);
-    auto cmdOk  = std::make_shared<std::atomic<bool>>(false);
-
-    bool ok = Shell::enqueueDeferred([cmdStr, output, first, done, cmdOk]() {
+    // Shell::execute runs on the loop task, never here: the async_tcp stack
+    // is sized for WS frames. async_tcp sends the reply the job publishes.
+    auto reply = std::make_shared<DeferredReply>();
+    reply->timeoutBody = "{\"ok\":false,\"error\":\"shell timeout (5s)\"}";
+    _replyDeferred(req, reply, [cmdStr, reply]() {
+      // shared_ptr: a sink line that lands after execute returns stays valid.
+      auto output = std::make_shared<String>("[");
+      auto first  = std::make_shared<bool>(true);
       ShellResult r = Shell::execute(cmdStr.c_str(), [output, first](const char* line) {
         if (!*first) *output += ",";
         *output += "\"";
@@ -1059,32 +1124,12 @@ void HttpServer::setupRoutes() {
         *first = false;
       });
       *output += "]";
-      *cmdOk = (r == ShellResult::Ok);
-      *done = true;
+      reply->code = 200;
+      reply->body = (r == ShellResult::Ok) ? "{\"ok\":true,\"output\":" : "{\"ok\":false,\"output\":";
+      reply->body += *output;
+      reply->body += "}";
+      deferredPublish(reply->state);
     });
-    if (!ok) {
-      req->send(503, "application/json", "{\"ok\":false,\"error\":\"shell busy\"}");
-      return;
-    }
-
-    // Spin-yield up to 5 s for the ring to drain. AsyncTCP task yielding
-    // here lets the main loop's Shell::loop() pick up our slot. delay(5)
-    // ~= 5 ms FreeRTOS tick yield. 1000 iters = 5 s ceiling - matches the
-    // WiFi/MQTT timeouts a single CLI command is allowed to consume.
-    const uint32_t pollMs   = 5;
-    const uint32_t maxPolls = 1000;
-    for (uint32_t i = 0; i < maxPolls && !*done; i++) delay(pollMs);
-
-    if (!*done) {
-      req->send(504, "application/json",
-                "{\"ok\":false,\"error\":\"shell timeout (5s)\"}");
-      return;
-    }
-
-    String resp = *cmdOk ? "{\"ok\":true,\"output\":" : "{\"ok\":false,\"output\":";
-    resp += *output;
-    resp += "}";
-    req->send(200, "application/json", resp);
   });
   server.addHandler(cmdHandler);
 
@@ -1093,6 +1138,10 @@ void HttpServer::setupRoutes() {
   server.on("/ota", HTTP_POST,
     [](AsyncWebServerRequest* req) {
       const uint8_t* mark = (const uint8_t*)req->_tempObject;
+      if (mark && *mark == OTA_MARK_BUSY) {
+        req->send(409, "application/json", "{\"ok\":false,\"error\":\"an OTA update is already running, retry later\"}");
+        return;
+      }
       if (mark && *mark != ROUTE_AUTH_OK) { _replyDenied(req, *mark == ROUTE_AUTH_LOCKED); return; }
       // An accepted chunk 0 settles auth: a lockout started meanwhile by other
       // requests must not skip the restart into the image just flashed.
@@ -1119,10 +1168,25 @@ void HttpServer::setupRoutes() {
       if (index == 0) {
         uint8_t* mark = (uint8_t*)malloc(1);
         if (mark) *mark = (uint8_t)_authCounted(req);
+        // A pull OTA or another upload already drives Update: drop every chunk.
+        if (mark && *mark == ROUTE_AUTH_OK) {
+          if (!OTAUpdate::claimUpdate(OTA_OWNER_UPLOAD)) {
+            *mark = OTA_MARK_BUSY;
+            Log::warn(TAG, "web.ota_upload_refused reason=update_running");
+          } else {
+            // Held until the connection ends, so the reply reads this upload's result.
+            req->onDisconnect([]() {
+              if (Update.isRunning()) Update.abort();
+              OTAUpdate::releaseUpdate(OTA_OWNER_UPLOAD);
+            });
+          }
+        }
         req->_tempObject = mark;
       }
       if (req->_tempObject == nullptr || *(const uint8_t*)req->_tempObject != ROUTE_AUTH_OK) {
-        if (index == 0) Log::warn(TAG, "web.ota_upload_refused reason=unauthorized");
+        if (index == 0 && (!req->_tempObject || *(const uint8_t*)req->_tempObject != OTA_MARK_BUSY)) {
+          Log::warn(TAG, "web.ota_upload_refused reason=unauthorized");
+        }
         return;
       }
       if (index == 0) {
@@ -1169,7 +1233,7 @@ void HttpServer::setupRoutes() {
     while (f) {
       if (!first) json += ",";
       json += "{\"name\":\"";
-      json += f.name();
+      jsonAppendEscaped(json, f.name());
       json += "\",\"size\":";
       json += f.size();
       json += ",\"dir\":";
@@ -1253,11 +1317,7 @@ void HttpServer::setupRoutes() {
     if (useScripts) path = "/scripts" + path;
     // The config file never takes an in-place write. Live config is untouched.
     if (useLFS && configPathIsLive(path.c_str())) {
-      size_t n = _configWriteOrReply(req, body, /*restart=*/false);
-      if (n == 0) return;
-      char cmsg[64];
-      snprintf(cmsg, sizeof(cmsg), "{\"ok\":true,\"bytes\":%u}", (unsigned)n);
-      req->send(200, "application/json", cmsg);
+      _configWriteOrReply(req, body, /*restart=*/false, /*fileRoute=*/true);
       return;
     }
     // Content-Length 0 is a legitimate empty file (editor cleared and saved).

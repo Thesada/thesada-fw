@@ -115,3 +115,18 @@ class HttpSlotClaim {
   std::atomic<uint32_t>& _busy;
   bool                   _held;
 };
+
+// in: one response header line. out: true for a Transfer-Encoding other than
+// identity, framing the cellular reader does not strip from the body.
+inline bool httpHeaderFramed(const char* line) {
+  static const char kName[] = "transfer-encoding:";
+  if (!line) return false;
+  for (size_t i = 0; i < sizeof(kName) - 1; ++i) {
+    char c = line[i];
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    if (c != kName[i]) return false;
+  }
+  const char* v = line + sizeof(kName) - 1;
+  while (*v == ' ' || *v == '\t') ++v;
+  return strcmp(v, "identity") != 0;
+}

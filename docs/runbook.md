@@ -18,7 +18,7 @@ What the user sees: the device drops mTLS and the app has pushed it into **passw
 ## OTA bricked the device (factory recovery)
 
 1. First check it is actually bricked vs mid-recovery: on serial, read the boot line `Boot reset=<reason>` (`main.cpp:35`) and `ota.status` (`pending_verify` / `valid` / `invalid`, `Shell.cpp:1550`).
-2. Bootloader rollback is compiled in (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`) but the app does not explicitly mark itself valid - health-gated rollback is a known enhancement, not yet implemented. If the device rolled back on its own to the prior image, it may already be recovering.
+2. Bootloader rollback is compiled in (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`) and health-gated: a new OTA image is marked valid on its first MQTT session or after five minutes up, and three crash resets in a row switch back to the other slot (26.10.1 and later, see [invariants](invariants.md)). A USB-flashed image is never rolled back. If the device rolled back on its own to the prior image, it may already be recovering.
 3. If it is boot-looping on a bad image: there is **no OTA-side recovery** - recover over **serial/USB reflash** with a known-good build. *(Exact flash command/board target: use the project's standard PlatformIO upload for that board; verify the port first.)*
 4. After reflash, re-pair (cert was not affected unless you erased NVS).
 5. Note: no dedicated boot-loop counter exists (only a monotonic brownout counter, `main.cpp:52`).
@@ -60,6 +60,31 @@ What the user sees: the device drops mTLS and the app has pushed it into **passw
 1. Symptom: Telegram alerts stop; fw logs `HTTP 401/404 for ...` (`TelegramModule.cpp:185`). Alerts still reach the app over MQTT (only the Telegram channel is down) - and this failure is **log-only**, not surfaced (see failure-modes/alerts.md).
 2. Update the token on the device: `secret.set` (or `config.set`) the `bot_token`, then re-provision / restart. *(Confirm the exact key name on the running build.)*
 3. Verify: send a test alert and confirm delivery; the `HTTP 401` log clears.
+
+## Site power outage (UPS mode)
+
+Needs the board fed 5 V on USB-C. On the LILYGO T-SIM7080G the solar plug charges the cell through a separate CN3065, so the AXP2101 never sees it: no VBUS loss to detect, and no VBUS insert to power the board back on after a drained shutdown.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `power.ups.enabled` | `false` | Watch VBUS. Off: nothing changes |
+| `power.ups.pct` | `50` | On battery and below this: read, publish, deep sleep |
+| `power.ups.sleep_s` | `900` | Deep sleep per low-battery cycle, 60 s .. 1 day |
+
+| Log / alert | Meaning |
+|---|---|
+| `power.state_change from=mains to=battery reason=vbus_lost`, alert `power_on_battery` (crit) | VBUS gone for 3 s |
+| `power.state_change from=battery to=low reason=below_pct` | Cycle starts: wait for MQTT (at most 240 s), `power.ups_read`, 15 s, `power.ups_sleep`, `power.modem_off`, deep sleep |
+| `power.state_change from=<battery,low> to=mains reason=vbus_back`, alert `power_restored` (warn) | VBUS back for 3 s, normal operation. Also raised by the first boot after a drained shutdown |
+| `power.pmu_boot on_src= on= off_src= off= vbus=` | AXP2101 REG 0x20 / 0x21 raw and by name: why this power-on (`pwron_key`, `vbus_insert`, ...) and the last power-off (`software` = the reserve below, `vsys_uv` = VSYS under voltage, `pwron_long`, ...) |
+| `power.pmu_reserve shutdown_pct=a->b voff_mv=c->d` | Chip value before and after the reserve PowerManager pins (10 %, 3000 mV) |
+| `power.reserve_reached`, alert `power_reserve_shutdown` (crit) | Gauge at the 10 % reserve on battery. Any PMU board, UPS mode or not. One reading goes out, then `power.reserve_shutdown` 10 s after MQTT is up (at most 120 s) and the PMU powers off |
+| `power.reserve_cancel reason=vbus_back` | VBUS came back during that wait, the board stays up |
+
+1. Check: `ups` on the shell prints state, VBUS, battery % and thresholds.
+2. A board in the low cycle answers only during its wake. Restored VBUS is seen at the next wake, at most `sleep_s` later.
+3. A board that powered off at the reserve stays off until a power-on source fires. VBUS insert is one only if the chip's OTP says so, so plug USB-C back in and, if nothing boots within a minute, press PWR for about 2 s (under the 6 s long press that powers it off). The boot raises `power_restored` and logs `off=software`.
+4. To update a board in the low cycle, pull it (`ota.check` in a wake) or push it over HTTP and then run `restart` in the same wake. A pushed image is not held against the low-cycle sleep, and a deep-sleep wake boots the old slot again.
 
 ---
 

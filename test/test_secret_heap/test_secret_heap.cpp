@@ -134,6 +134,43 @@ void test_secret_string_null_or_empty_wipes_nothing(void) {
   TEST_ASSERT_EQUAL_UINT(0, g_wipes);
 }
 
+// L6: a stack copy of a secret is wiped when its scope ends, on every path.
+static int scrubbed_early_return(bool early) {
+  char buf[KEY_LEN + 1];
+  SecretScrub scrub(buf, sizeof(buf));
+  memcpy(buf, KEY, sizeof(buf));
+  if (early) return 1;
+  return 2;
+}
+
+void test_scrub_wipes_at_scope_end(void) {
+  char buf[KEY_LEN + 1];
+  {
+    SecretScrub scrub(buf, sizeof(buf));
+    memcpy(buf, KEY, sizeof(buf));
+    TEST_ASSERT_EQUAL_UINT(0, g_wipes);
+  }
+  TEST_ASSERT_EQUAL_UINT(1, g_wipes);
+  TEST_ASSERT_EQUAL_UINT(sizeof(buf), g_wipedBytes);
+  TEST_ASSERT_EQUAL_MEMORY(KEY, g_seen, KEY_LEN);
+  for (size_t i = 0; i < sizeof(buf); i++) TEST_ASSERT_EQUAL_UINT8(0, buf[i]);
+}
+
+void test_scrub_wipes_on_early_return(void) {
+  TEST_ASSERT_EQUAL_INT(1, scrubbed_early_return(true));
+  TEST_ASSERT_EQUAL_UINT(1, g_wipes);
+  TEST_ASSERT_EQUAL_UINT(KEY_LEN + 1, g_seenLen);
+  TEST_ASSERT_EQUAL_MEMORY(KEY, g_seen, KEY_LEN);
+  TEST_ASSERT_EQUAL_INT(2, scrubbed_early_return(false));
+  TEST_ASSERT_EQUAL_UINT(2, g_wipes);
+}
+
+void test_scrub_of_nothing_wipes_nothing(void) {
+  { SecretScrub a(nullptr, 8); }
+  { char b[4]; SecretScrub c(b, 0); }
+  TEST_ASSERT_EQUAL_UINT(0, g_wipes);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_free_wipes_the_whole_block);
@@ -145,5 +182,8 @@ int main(int, char**) {
   RUN_TEST(test_secret_string_wipes_on_destruction);
   RUN_TEST(test_secret_string_copies_and_moves_all_wipe);
   RUN_TEST(test_secret_string_null_or_empty_wipes_nothing);
+  RUN_TEST(test_scrub_wipes_at_scope_end);
+  RUN_TEST(test_scrub_wipes_on_early_return);
+  RUN_TEST(test_scrub_of_nothing_wipes_nothing);
   return UNITY_END();
 }

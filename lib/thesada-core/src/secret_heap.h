@@ -80,3 +80,19 @@ class SecretString {
  private:
   std::string s_;
 };
+
+// A stack buffer that holds a secret, wiped when its scope ends, on every
+// return path. in: buffer, bytes. A null buffer or 0 bytes wipes nothing.
+class SecretScrub {
+ public:
+  SecretScrub(void* p, size_t n) : p_(p), n_(n) {}
+  SecretScrub(const SecretScrub&) = delete;
+  SecretScrub& operator=(const SecretScrub&) = delete;
+  ~SecretScrub() {
+    if (p_ && n_) secretWipe(p_, n_);
+  }
+
+ private:
+  void*  p_;
+  size_t n_;
+};

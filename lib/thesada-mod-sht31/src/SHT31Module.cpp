@@ -70,10 +70,13 @@ void SHT31Module::begin() {
   // short-circuit (MQTT is not up during module begin) so the configs would
   // never land on the broker.
 
+  // UPS mode asks for one reading per low-battery wake: due on the next loop.
+  EventBus::subscribe("sensors.read", [this](JsonObject) { _lastRead = millis() - _intervalMs; });
+
   // Register under the unified `sensors` CLI. The old standalone
   // `sht31` command is gone - use `sensors sht31` instead.
   SensorRegistry::add("sht31", "temperature + humidity (I2C)",
-    [](ShellOutput out, void* ctx) {
+    [](const ShellOutput& out, void* ctx) {
       static_cast<SHT31Module*>(ctx)->sensorRead(out);
     }, this, true);
 
@@ -231,7 +234,7 @@ void SHT31Module::readAndPublish() {
 }
 
 // SensorRegistry read callback. Outputs two lines on success, one on error.
-void SHT31Module::sensorRead(ShellOutput out) {
+void SHT31Module::sensorRead(const ShellOutput& out) {
   if (!_ok) { out("  not initialized"); return; }
   float t, h;
   if (sht31Read(_addr, t, h)) {
@@ -246,7 +249,7 @@ void SHT31Module::sensorRead(ShellOutput out) {
 }
 
 // Report module status
-void SHT31Module::status(ShellOutput out) {
+void SHT31Module::status(const ShellOutput& out) {
   char line[64];
   if (_ok) {
     snprintf(line, sizeof(line), "addr=0x%02X  %.1fC  %.1f%%", _addr, _lastTemp, _lastHumid);
@@ -257,7 +260,7 @@ void SHT31Module::status(ShellOutput out) {
 }
 
 // Run self-test
-void SHT31Module::selftest(ShellOutput out) {
+void SHT31Module::selftest(const ShellOutput& out) {
   if (!_ok) { out("[WARN] SHT31 not initialized"); return; }
   float t, h;
   if (sht31Read(_addr, t, h)) {

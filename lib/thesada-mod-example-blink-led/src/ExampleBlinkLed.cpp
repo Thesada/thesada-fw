@@ -39,7 +39,7 @@ void ExampleBlinkLed::loop() {
 
 // One line for `module.status`.
 // in: out sink. out: "pin=<n> state=on|off interval_ms=<n>".
-void ExampleBlinkLed::status(ShellOutput out) {
+void ExampleBlinkLed::status(const ShellOutput& out) {
   char line[64];
   snprintf(line, sizeof(line), "pin=%d state=%s interval_ms=%u", _pin, _on ? "on" : "off", (unsigned)_intervalMs);
   out(line);

@@ -550,7 +550,7 @@ static void finishCheck(EnrollJob* job) {
 }
 
 // Print the enrollment step. in: unused argc/argv, shell writer. out: none.
-static void cmd_enroll_status(int, char**, ShellOutput out) {
+static void cmd_enroll_status(int, char**, const ShellOutput& out) {
   char line[192];
   snprintf(line, sizeof(line), "step:        %s", stepName(_step));         out(line);
   snprintf(line, sizeof(line), "active:      %s", _active ? "yes" : "no");  out(line);

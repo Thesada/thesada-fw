@@ -12,8 +12,8 @@ public:
   virtual void begin() = 0;
   virtual void loop() = 0;
   virtual const char* name() = 0;
-  virtual void status(ShellOutput out) { out("ok"); }
-  virtual void selftest(ShellOutput out) {}
+  virtual void status(const ShellOutput& out) { out("ok"); }
+  virtual void selftest(const ShellOutput& out) {}
 
   // Activation gate: ModuleRegistry runs a module only when
   // config[configKey()].enabled resolves true, defaulting to coreModule().
