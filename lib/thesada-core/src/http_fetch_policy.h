@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <strings.h>
 
 // First body bytes echoed to the shell. The rest is counted, not kept.
 static constexpr size_t HTTP_PREVIEW_CAP = 1024;
@@ -117,7 +118,8 @@ class HttpSlotClaim {
 };
 
 // in: one response header line. out: true for a Transfer-Encoding other than
-// identity, framing the cellular reader does not strip from the body.
+// identity (any case, trailing blanks ignored), framing the cellular reader
+// does not strip from the body.
 inline bool httpHeaderFramed(const char* line) {
   static const char kName[] = "transfer-encoding:";
   if (!line) return false;
@@ -128,5 +130,7 @@ inline bool httpHeaderFramed(const char* line) {
   }
   const char* v = line + sizeof(kName) - 1;
   while (*v == ' ' || *v == '\t') ++v;
-  return strcmp(v, "identity") != 0;
+  size_t n = strlen(v);
+  while (n > 0 && (v[n - 1] == ' ' || v[n - 1] == '\t')) --n;
+  return !(n == 8 && strncasecmp(v, "identity", 8) == 0);
 }

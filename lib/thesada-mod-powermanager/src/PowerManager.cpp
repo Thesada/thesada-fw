@@ -9,6 +9,7 @@
 #include <EventBus.h>
 #include <ModuleRegistry.h>
 #include <MQTTClient.h>
+#include <SleepManager.h>
 #include <ups_policy.h>
 #include "UpsMode.h"
 #include <ArduinoJson.h>
@@ -132,7 +133,12 @@ void PowerManager::begin() {
     }
   }
 
-  if (_pmuOk) UpsMode::begin();
+  if (_pmuOk) {
+    if (!SleepManager::addHold([]() { return _reserve.pending; })) {
+      Log::error(TAG, "power.sleep_hold_failed reason=reserve");
+    }
+    UpsMode::begin();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -147,12 +153,19 @@ void PowerManager::alert(const char* severity, const char* code, const char* mes
 }
 
 // Flush MQTT, release the IRQ line, then PMU off. Every rail but RTC drops.
+// VBUS back during the flush cancels it.
 static void reserveShutdown() {
   Log::kvfw(TAG, "power.reserve_shutdown pct=%d threshold=%u",
             PowerManager::getPercent(), (unsigned)PMU_SHUTDOWN_PCT);
   for (int i = 0; i < 20 && MQTTClient::connected(); i++) {
     MQTTClient::loop();
     delay(50);
+  }
+  if (_pmu.isVbusIn()) {
+    Log::kvf(TAG, "power.reserve_cancel reason=vbus_back pct=%d", PowerManager::getPercent());
+    _reserve = PmuReserve{};
+    _pmu.clearIrqStatus();
+    return;
   }
   // A held IRQ pin could power the chip straight back on (REG 0x20 bit 1).
   _pmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
@@ -181,6 +194,7 @@ static bool reservePoll(uint32_t now) {
                 pct, (unsigned)PMU_SHUTDOWN_PCT);
       snprintf(msg, sizeof(msg), "Battery reserve reached at %d%%, powering off", pct);
       PowerManager::alert("crit", "power_reserve_shutdown", msg);
+      UpsMode::persistBattery();
       JsonDocument doc;
       EventBus::publish("sensors.read", doc.to<JsonObject>());
       break;

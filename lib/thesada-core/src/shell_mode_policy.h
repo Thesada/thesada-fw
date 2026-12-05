@@ -64,8 +64,11 @@ inline ShellMode shellModeResolve(bool keyPresent, const char* stringValue) {
 
 // in: the config root. out: its shell.mode, read fresh. An explicit
 // "mode": null is present, so the key is found by walking the section.
+// A "shell" that is set but not an object cannot hold a mode, so it closes.
 inline ShellMode shellModeOf(JsonVariantConst root) {
-  JsonObjectConst shell = root["shell"].as<JsonObjectConst>();
+  JsonVariantConst section = root["shell"];
+  if (!section.isNull() && !section.is<JsonObjectConst>()) return SHELL_MODE_OFF;
+  JsonObjectConst shell = section.as<JsonObjectConst>();
   bool present = false;
   if (!shell.isNull()) {
     for (JsonPairConst kv : shell) {

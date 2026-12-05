@@ -24,6 +24,8 @@ uint64_t SleepManager::_sleepUs      = 0;
 uint32_t SleepManager::_wakeStart    = 0;
 uint32_t SleepManager::_wakeSpanMs   = 0;
 void   (*SleepManager::_beforeSleep)() = nullptr;
+SleepHoldFn SleepManager::_holds[SLEEP_HOLDS_MAX] = {};
+size_t      SleepManager::_holdCount = 0;
 
 // Initialize RTC data, read sleep config, and set wake deadline
 void SleepManager::begin() {
@@ -79,14 +81,31 @@ void SleepManager::begin() {
            (unsigned long)(_wakeSpanMs / 1000), (unsigned long)sleepS, (unsigned long)_rtc.bootCount);
 }
 
-// Enter deep sleep when the wake deadline has passed and no pending OTA image
-// still waits for its confirm (sleepHeldForOta).
+// Enter deep sleep when the wake deadline has passed, no pending OTA image
+// still waits for its confirm (sleepHeldForOta) and no module hold is on.
 void SleepManager::loop() {
   if (!_enabled) return;
   if (!sleepWakeDone(millis(), _wakeStart, _wakeSpanMs)) return;
 
   if (heldForOta()) return;
+  if (heldByModule()) return;
   gracefulShutdown();
+}
+
+bool SleepManager::addHold(SleepHoldFn fn) {
+  return sleepHoldAdd(_holds, _holdCount, SLEEP_HOLDS_MAX, fn);
+}
+
+// True while a registered hook keeps the timed sleep off. Logs each edge.
+bool SleepManager::heldByModule() {
+  static bool heldLogged = false;
+  const bool held = sleepHeldByAny(_holds, _holdCount);
+  if (held != heldLogged) {
+    Log::kvf(TAG, "sleep.state_change from=%s to=%s reason=module_hold",
+             held ? "awake" : "held", held ? "held" : "awake");
+    heldLogged = held;
+  }
+  return held;
 }
 
 // True while a pending OTA image still waits for its confirm (sleepHeldForOta)

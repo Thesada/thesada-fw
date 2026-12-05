@@ -30,6 +30,8 @@ inline bool mqttRollbackShould(const char* lgRaw, bool haveLg,
   char lgBuf[384];
   const char* lg = mqttSnapshotNormalise(lgRaw, lgBuf, sizeof(lgBuf)) ? lgBuf : lgRaw;
   if (!rbCfg || !*rbCfg) return false;        // no failing candidate recorded
+  char rbBuf[384];
+  if (mqttSnapshotNormalise(rbCfg, rbBuf, sizeof(rbBuf))) rbCfg = rbBuf;
   if (!cur) return false;
   if (strcmp(cur, rbCfg) != 0) return false;  // current != the config that failed
   if (strcmp(cur, lg) == 0) return false;     // current == last-good
@@ -83,7 +85,10 @@ enum MqttSessionLg {
 // out: DIAL with lg parsed and carrying a broker, RETRY on a parse out of heap.
 inline MqttSessionLg mqttRollbackSessionDecide(bool persistFailed, const char* failing, const char* cur,
                                                const char* lgText, JsonDocument& lg) {
-  if (!persistFailed || !failing || !*failing || !cur || strcmp(failing, cur) != 0) return MQTT_LG_LIVE;
+  if (!persistFailed || !failing || !*failing || !cur) return MQTT_LG_LIVE;
+  char fBuf[384];
+  if (mqttSnapshotNormalise(failing, fBuf, sizeof(fBuf))) failing = fBuf;   // legacy marker
+  if (strcmp(failing, cur) != 0) return MQTT_LG_LIVE;
   if (!lgText) return MQTT_LG_LIVE;
   const DeserializationError err = deserializeJson(lg, lgText);
   if (err) return err == DeserializationError::NoMemory ? MQTT_LG_RETRY : MQTT_LG_LIVE;
