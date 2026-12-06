@@ -99,9 +99,11 @@ test-lua: ## Lua rules harness against the mocked bindings
 	$(LUA) tests/lua/run_all.lua
 
 .PHONY: test-gates
-test-gates: ## Self-test the invariant-ledger gate and the release tag check (CI runs both in the invariant-ledger job)
+test-gates: ## Self-test the invariant-ledger gate and the release tag check (CI runs both in the invariant-ledger job), then the manifest signed-bytes encoder and the dashboard HTML gate
 	./tests/test_invariant_ledger.sh
 	./tests/test_release_target.sh
+	python3 tests/test_manifest_sig.py
+	./tests/test_dashboard_html.sh
 
 .PHONY: coverage
 coverage: ## Per-file line-coverage floors from scripts/coverage-floors.txt
@@ -111,7 +113,7 @@ coverage: ## Per-file line-coverage floors from scripts/coverage-floors.txt
 ci: test lint coverage dist ## Local CI: host tests, lint, coverage floors, every board build
 
 .PHONY: lint
-lint: ## cppcheck + clang-tidy on the pure units, the ADS1115 readADC_ ban, then the path-safety, lib-deps, Lua-entry, route-auth and config-mask gates
+lint: ## cppcheck + clang-tidy on the pure units, the ADS1115 readADC_ ban, then the path-safety, lib-deps, Lua-entry, route-auth, config-mask and dashboard HTML gates
 	./scripts/static-check.sh
 	./scripts/tidy-check.sh
 	./scripts/check-path-safety.sh
@@ -119,6 +121,7 @@ lint: ## cppcheck + clang-tidy on the pure units, the ADS1115 readADC_ ban, then
 	./scripts/check-lua-entry.sh
 	./scripts/check-route-auth.sh
 	./scripts/check-config-mask.sh
+	./scripts/check-dashboard-html.sh
 
 .PHONY: tidy
 tidy: ## clang-tidy alone (.clang-tidy), via the native test units

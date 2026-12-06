@@ -75,8 +75,16 @@ inline bool mqttTopicIsAlert(const char* topic) {
   return n >= t && strcmp(topic + n - t, kTail) == 0;
 }
 
-// Keep only the valid alert entries of a ring of cap slots, in order, packed
-// from head. Msg: char topic[], bool valid. in: ring, cap, head, tail, count
+// in: topic. out: true for one that ends in "/status/ota", the OTA check result.
+inline bool mqttTopicIsOtaStatus(const char* topic) {
+  static const char kTail[] = "/status/ota";
+  if (!topic) return false;
+  const size_t n = strlen(topic), t = sizeof(kTail) - 1;
+  return n >= t && strcmp(topic + n - t, kTail) == 0;
+}
+
+// Keep only the valid alert and status/ota entries of a ring of cap slots,
+// in order, packed from head. Msg: char topic[], bool valid. in: ring, cap, head, tail, count
 // (tail and count updated, head kept). out: entries dropped.
 template <typename Msg>
 inline unsigned mqttQueueKeepAlerts(Msg* q, unsigned cap, uint8_t head, uint8_t& tail,
@@ -85,7 +93,7 @@ inline unsigned mqttQueueKeepAlerts(Msg* q, unsigned cap, uint8_t head, uint8_t&
   unsigned kept = 0;
   for (unsigned i = 0; i < count; ++i) {
     Msg& m = q[(head + i) % cap];
-    if (!m.valid || !mqttTopicIsAlert(m.topic)) continue;
+    if (!m.valid || !(mqttTopicIsAlert(m.topic) || mqttTopicIsOtaStatus(m.topic))) continue;
     const unsigned w = (head + kept) % cap;
     if (&q[w] != &m) q[w] = m;
     ++kept;

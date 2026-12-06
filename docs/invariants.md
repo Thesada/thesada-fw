@@ -30,8 +30,10 @@ How enforced: `scripts/check-path-safety.sh`, run by the
 `LittleFS.open()` whose first argument is not a string literal unless
 that exact call is in the script's `ALLOWED` list with a comment naming
 the guard that makes it safe. Literal paths are safe by construction and
-ignored, which keeps the list to the 5 dynamic sites rather than all 28
-opens. Moving code does not break it; adding or changing a dynamic call
+ignored, which keeps the list to the 3 dynamic sites rather than all
+opens. A path routed through `Shell::resolveFS` opens on the resolved
+`fs::FS`, not `LittleFS`, so `lua.load` and `/api/file` carry their
+`pathSafe` check in the handler, ahead of resolution. Moving code does not break it; adding or changing a dynamic call
 does. This replaces "reviewers grep for it", which is what let
 `lua.load` ship without a check.
 
@@ -75,13 +77,33 @@ filesystems: `rename` cannot cross mounts, and stripping both prefixes
 for the source's FS turned `fs.mv /data.csv /sd/data.csv` into a rename
 of `/data.csv` onto itself that replied `Renamed`.
 
+`lua.load` routes the same way, so `lua.load /sd/x.lua` reads the card.
+HTTP `/api/file` and `/api/files` map `source=` onto a Shell path
+(`file_source_policy.h`, host-tested in `test/test_file_source`): `sd`,
+the default, goes under `/sd`, `scripts` under `/scripts`, and both
+resolve through the registry, so an SPI card is served like an SDMMC one.
+`littlefs` is LittleFS as named. An `sd` request with nothing mounted at
+`/sd` is refused, never served from LittleFS, and the protected-file and
+live-config checks key on the filesystem the path resolved to.
+`/api/info` reports `sd` and `/api/backup` writes the card through the
+same mount. `registerFS` publishes a slot before its count (release, and
+acquire in `resolveFS` / `stripPrefix`), since the HTTP handlers resolve
+on async_tcp.
+
 How enforced: core does not depend on the SD module (one-way: SD
 module depends on core). Modules call `Shell::registerFS` in their
 own `begin()` after mount; core never imports SD-mod headers.
+`scripts/check-path-safety.sh` fails on `SD_MMC` or an `SD.` call
+outside `lib/thesada-mod-sd`, comments aside.
+
+Dated 2026-12-05
 
 Source: `lib/thesada-core/src/Shell.cpp::resolveFS`, `stripPrefix`,
 `registerFS`, `cmd_mv`; `lib/thesada-mod-sd/src/SDModule.cpp::begin` (caller);
-`lib/thesada-core/src/MQTTClient.cpp::runCli` (consumer).
+`lib/thesada-core/src/MQTTClient.cpp::runCli` (consumer);
+`lib/thesada-mod-scriptengine/src/ScriptEngine.cpp` (`lua.load`);
+`lib/thesada-mod-httpserver/src/HttpServer.cpp` (`_fileTargetOrReply`);
+`lib/thesada-core/src/file_source_policy.h`; `scripts/check-path-safety.sh`.
 
 ---
 
@@ -139,18 +161,30 @@ the rotation path stays flash-based.
 
 How enforced: any change to `OTAUpdate::configureSecureClient` must
 keep both guards. Reviewers grep for new `setInsecure()` calls. The
-one sanctioned `setInsecure()` is the Telegram webhook client, and
-only when no `/webhook-ca.crt` exists in LittleFS: the endpoint is an
-arbitrary operator-chosen URL that cannot be pinned ahead of time.
+sanctioned ones are:
+
+| Call site | Runs unverified when |
+|---|---|
+| `OTAUpdate.cpp::configureSecureClient` | no CA loaded at all. `begin()` and `check()` let that through only with `ota.allow_insecure=true` |
+| `MQTTClient.cpp::begin` | no CA loaded at all and `mqtt.allow_insecure=true` |
+| `Shell.cpp::httpFetchRun` (`net.http` on WiFi) | `--insecure` is passed and `/ca.crt` cannot be opened. This path has no baked-in fallback bundle |
+| `Cellular.cpp::httpsGet` | `caPem` is null or empty. The caller owns the opt-in: OTA passes null only with no CA at all, `net.http` only with `--insecure` and no readable `/ca.crt` |
+| `TelegramModule.cpp` webhook client | no readable `/webhook-ca.crt`. This one needs no opt-in key: the endpoint is an arbitrary operator-chosen URL that cannot be pinned ahead of time |
+
 Uploading `/webhook-ca.crt` (the endpoint's root, self-signed
-included) switches it to verified TLS - same override pattern as
-`/telegram-ca.crt` and `/ca.crt`.
+included) switches the webhook client to verified TLS - same override
+pattern as `/telegram-ca.crt` and `/ca.crt`.
+
+Dated 2026-12-05
 
 Source: `lib/thesada-core/src/OTAUpdate.cpp` `begin()`, `check()`,
 `configureSecureClient()`, `loadCaCert()`; `lib/thesada-core/src/MQTTClient.cpp`
 CA-load block; `lib/thesada-core/src/ota_ca_progmem.h`. The refuse/insecure/
 verified decision itself is `otaTlsMode()` in
-`lib/thesada-core/src/ota_verify_policy.h` (host-tested).
+`lib/thesada-core/src/ota_verify_policy.h` (host-tested). The other call
+sites: `lib/thesada-core/src/Shell.cpp` (`httpFetchRun`,
+`httpFetchRunCellular`), `lib/thesada-mod-cellular/src/Cellular.cpp::httpsGet`,
+`lib/thesada-mod-telegram/src/TelegramModule.cpp`.
 
 ### OTA fetches only `https://` URLs unless `ota.allow_insecure=true`
 
@@ -185,11 +219,22 @@ How enforced: `otaUrlAllowed()` in `ota_verify_policy.h`, host-tested in
 Source: `lib/thesada-core/src/OTAUpdate.cpp::check`,
 `lib/thesada-core/src/ota_verify_policy.h` (`otaUrlAllowed`, `otaRedirectAllowed`).
 
-### Every `OTAUpdate::check()` exit emits exactly one `<prefix>/status/ota` record
+### Every `OTAUpdate::check()` exit emits exactly one `<prefix>/status/ota` result record
 
-`refused` (with `reason` = `no-transport` | `no-manifest-url` | `no-ca` |
-`insecure-url` | `heap-low` | `manifest-fetch-failed` | `fled-release`), `up-to-date`, `updating`, or
-`failed`. Operators see the result of every check without needing serial.
+The result is `refused` (with `reason` = `no-transport` | `no-manifest-url` | `no-ca` |
+`insecure-url` | `manifest-fetch-failed` | `fled-release`), `up-to-date`, or
+`failed` (with `from`, `to` and `version`). Operators see the result of every check without needing serial.
+
+`updating` (with `from` and `to`) is a progress record, not a result. It goes out
+before the download, which drops the MQTT session. A good apply then reboots and
+sends nothing more, so `updating` is the last record of that check and the new
+image's version shows the outcome. A failed apply sends `updating` and then its
+one result, `failed`, which names both versions so it reads alone.
+
+A cellular handoff drops the queued readings but keeps queued `status/ota`
+records with the alerts (`mqttQueueKeepAlerts`), so a result queued in a WiFi
+outage still arrives over the modem. A check that drops MQTT under the heap gate
+(`otaCheckDropsMqtt`) queues its result the same way, and it goes out after the reconnect.
 Silent returns are a regression - any new bailout path in `check()` must
 add a matching `publishOtaRefusal` (or other state) call.
 
@@ -200,9 +245,15 @@ still delivered on reconnect. A `connected()` guard there silently drops
 exactly the diagnostic an offline operator needs.
 
 How enforced: code review checks new early-return branches in `check()`.
+`otaFailedRecord` in `ota_run_policy.h` is host-tested in `test/test_ota_run`,
+and the handoff filter (`mqttTopicIsOtaStatus`) in `test/test_mqtt_topic`.
 Bench test: drive each path via `cli/ota.check` and watch `status/ota`.
 
-Source: `lib/thesada-core/src/OTAUpdate.cpp` `check()` + `publishOtaRefusal()`.
+Dated 2026-12-05
+
+Source: `lib/thesada-core/src/OTAUpdate.cpp` `check()` + `publishOtaRefusal()`,
+`lib/thesada-core/src/ota_run_policy.h` (`otaFailedRecord`),
+`lib/thesada-core/src/mqtt_topic_policy.h` (`mqttQueueKeepAlerts`).
 
 ### OTA downloaded binary integrity verified by SHA256 streamed during download
 
@@ -267,7 +318,8 @@ so cellular OTA ran unverified TLS whatever the config said.
 `Transfer-Encoding` other than identity (`httpHeaderFramed`, the value in
 any case, trailing blanks ignored) is refused with
 `cellular.https_get_failed reason=transfer_encoding` before any body byte
-reaches the callback. Chunk framing used to land in the OTA SHA or the
+reaches the callback. A `Transfer-Encoding` line longer than the 255 characters
+the line buffer holds is refused too, never read as its cut prefix. Chunk framing used to land in the OTA SHA or the
 manifest parse with no hint why. The WiFi path's `HTTPClient` dechunks.
 
 How enforced: `httpsGet` takes the CA as a required argument with no
@@ -277,7 +329,7 @@ floor on `http_fetch_policy.h`. Code review keeps a non-null CA on every path th
 explicit insecure opt-in. Bench check on owb-debug: `net.http` to a host
 whose cert names another domain is refused over cellular.
 
-Dated 2026-11-29
+Dated 2026-12-05
 
 Source: `lib/thesada-core/src/OTAUpdate.cpp` (`otaCellularCa`,
 `otaHttpGetCellular`, `downloadBinaryChunkedCellular`),
@@ -418,15 +470,19 @@ kinds of holder must copy instead:
 |---|---|---|
 | `WiFiManager.cpp` `scanAndConnect()` NTP block | lwIP SNTP keeps the `configTime` server names and re-resolves them on every poll | file-static `s_ntpHost[2][2][DNS_MAX_NAME_LENGTH]` (256). The slot flips on each `configTime`, so SNTP is moved onto the fresh slot before the old one is written again. A host that does not fit falls back to the default |
 | `WiFiManager.cpp` `scanAndConnect()` candidates | `tryConnect` waits in `waitStep` between candidates | `Candidate::ssid[33]` by value, beside the password buffer |
-| `MQTTClient.cpp` `begin()` and the `loop()` reinit | `PubSubClient::setServer` keeps the host pointer | `_brokerHost[96]`. A longer host is still clipped, not refused (fw #78) |
+| `MQTTClient.cpp` `begin()`, `connect()` and the `loop()` reinit | `PubSubClient::setServer` keeps the host pointer | `_brokerHost[96]`. A longer host is refused, never clipped (`mqttHostCopy`): `begin()` leaves the buffer empty, a config rollback in `connect()` empties it and does not dial, the reinit keeps the previous broker and port |
 | `OTAUpdate.cpp` `check()` and the deferred check in `loop()` | the manifest fetch pumps the console, where `config.set` rebuilds the doc and `ota.check <url>` reassigns `_pendingManifestUrl` | the manifest URL as a `String` copy, and `cfg` read again after the fetch |
 
 How enforced: code review. A new pointer handed to a storing library, or a
 new wait that pumps the console while holding a config pointer, adds its
 row here naming the copy.
 
+Dated 2026-12-05
+
 Source: `lib/thesada-core/src/WiFiManager.cpp::scanAndConnect`,
-`lib/thesada-core/src/MQTTClient.cpp::begin`, `lib/thesada-core/src/OTAUpdate.cpp::check`.
+`lib/thesada-core/src/MQTTClient.cpp` (`begin`, `connect`, `loop`),
+`lib/thesada-core/src/mqtt_topic_policy.h::mqttHostCopy`,
+`lib/thesada-core/src/OTAUpdate.cpp::check`.
 
 ---
 
@@ -473,23 +529,28 @@ it was provisioned for is the only way to reach it.
 
 | Way in | Requires | Open while |
 |---|---|---|
-| `secret.set wifi.ap_password <value>` over the MQTT cli | the unit still talking to the broker | the unit is online |
-| `secret.set wifi.ap_password <value>` over the serial shell | the USB port, so physical access | always |
-| `scripts/flash-provision.sh` | a serial port - it drives `DeviceShell(port)` | always |
+| `secret.set wifi.ap_password <value>` over the MQTT cli | the unit still talking to the broker | the unit is online and `shell.mode` is `full` or `mqtt-only` |
+| `secret.set wifi.ap_password <value>` over the serial shell | the USB port, so physical access | `shell.mode` is `full` (the default) or `serial-only` |
+| `scripts/flash-provision.sh` | a serial port - it drives `DeviceShell(port)` | as the serial shell |
 
 Row one is the whole remote window. `secret.set` sits on the password row of
 the cli authorization table above, so it reaches a device that never paired,
 and `startFallbackAP` resolves the value on the next raise, so no restart is
 needed. Once WiFi drops, rows two and three both mean somebody standing at
-the hardware with the enclosure open.
+the hardware with the enclosure open. In `mqtt-only` and `off` the console
+reads and discards serial input, so rows two and three also need the mode
+changed first (see the `shell.mode` entry).
 
 Operational rule: seed `wifi.ap_password` while the unit is reachable, not
 when the AP is wanted. `wifi.ap_refused` logs only at the moment the fallback
 was needed, which is already the outage; `secret.info` reports presence ahead
 of time but needs a cert session over MQTT.
 
+Dated 2026-12-05
+
 Source: `lib/thesada-core/src/WiFiManager.cpp::startFallbackAP`,
-`lib/thesada-core/src/Shell.cpp` (`secret.set`, `secret.info`),
+`lib/thesada-core/src/Shell.cpp` (`secret.set`, `secret.info`, `pumpConsole`),
+`lib/thesada-core/src/shell_mode_policy.h`,
 `scripts/flash-provision.sh`.
 
 ### Device identity lives in its own NVS namespace and never leaves it
@@ -579,8 +640,8 @@ it follows the same factory-sticker model as the AP passphrase.
 
 | Rule | Why |
 |---|---|
-| exactly 8 digits, seeded by `flash-provision.sh` into NVS field `enroll.claim_code` | the sticker and the claim form carry it; the device only ever sends it, never shows it |
-| never rotates, not on WiFi re-config, not on re-enroll | a rotated code no longer matches the sticker, and the unit has no display to show a new one |
+| exactly 8 digits, seeded by `flash-provision.sh` into NVS field `enroll.claim_code` | the sticker and the claim form carry it. The device sends it to the app, and shows it only inside the claim link on the setup portal's success page |
+| the device never rotates it, not on WiFi re-config, not on re-enroll. `flash-provision.sh --force` writes a new one (and a new AP passphrase) | a rotated code no longer matches the sticker, so a forced run means a new sticker |
 | password-session `secret.set` refuses the field | a holder of the shared pairing credential could otherwise set a known code and claim the unit into their own tenant |
 | never derived from the MAC or the device id | the device id is broadcast in the AP SSID, so a derived code is computable by anyone in range |
 | sent to the app only over a CA-verified HTTPS base (`enrollUrlUsable`: `https://` only, no userinfo, query or fragment) | plain http would hand the code, and later the private key, to the network |
@@ -589,8 +650,12 @@ Eight digits is a small space on purpose: it has to be typeable. The app
 carries the rest of the guess resistance with a per-device failed-claim cap;
 the device cannot, because claiming happens between the account and the app.
 
+Dated 2026-12-05
+
 Source: `lib/thesada-core/src/enroll_policy.h`, `test/test_enroll_policy/`,
 `lib/thesada-core/src/cli_authz_policy.h::cliAuthzSecretFieldAllowed`,
+`lib/thesada-core/src/SetupPortal.cpp`,
+`lib/thesada-mod-httpserver/src/HttpServer.cpp::sendSetupPage`,
 `scripts/flash-provision.sh`.
 
 ### An enrolled cert is stored once, never re-polled, and acked after mTLS
@@ -605,12 +670,12 @@ each issue revokes the one before. The ack seals the enrollment row for good.
 | write order is the NVS `ack_pending` flag, the staged `mqtt.*` fields with their `stg` marker set last, the cert, then `mqtt.*` config, then the marker cleared (`enrollCommit`) | the config is the commit point, so it never names the enrolled broker while no cert for it is stored |
 | a failed cert or config write clears the cert, the marker and the ack, so config and cert are both what they were and the next poll stores again. A cert that will not clear keeps the marker and reboots | a stored cert with the old config would sit in `await_mtls` and never poll again |
 | at boot, before the start step, a set marker with a stored pair that validates and a pending ack rolls forward: config from the staged fields, then a reboot when it changed. Any other marker rolls back to no cert. A marker with a cleared ack is only removed. An ack flag NVS cannot read leaves marker, ack, cert and config for the next boot (`enrollRecover`) | a power cut anywhere in the store ends fully old and re-enrollable, or fully new. The app re-signs on every poll until the ack, so a rollback costs one poll |
-| the ack goes out only after a WiFi broker session that presented the client cert | sealing a cert that never connected leaves the app no way to re-issue |
+| the ack is due only after a broker session counted as mTLS (`mtlsSessionUp`), on WiFi or cellular. The ack POST itself waits for WiFi | sealing a cert that never connected leaves the app no way to re-issue |
 | the enrollment POST verifies the server against `/ca.crt` or the baked roots, never `setInsecure` | the claim code goes out, and the private key comes back, on this link |
 | HTTPS runs on its own 12 KB task; Config, Secret and NVS are touched only from the main loop | the handshake overflows the loop stack, and Config is single-task |
 | a timed-out POST is kept until its task finishes, and no second POST starts while it is alive | dropping the job and starting another overlaps two handshakes and leaks the first |
 
-Dated 2026-11-22
+Dated 2026-12-05
 
 Source: `lib/thesada-core/src/Enroll.cpp`, `lib/thesada-core/src/enroll_policy.h`,
 `lib/thesada-core/src/enroll_commit_policy.h`, `test/test_enroll_commit/`,
@@ -792,9 +857,12 @@ The verdict is now the conjunction of three terms:
 | cert validates | `validateClientCertKey` parses both and matches the pair |
 | `_brokerPort == MQTT_MTLS_PORT` | the port last handed to `setServer`, which is the one this session dials |
 
-`_brokerPort` is written at both `setServer` call sites (`begin()` and the
-deferred reinit reconnect), only together with the host it belongs to, so a
-refused host leaves both as they were. It is never read out of `Config` at some other moment,
+`setServer` has three call sites: `begin()`, `connect()` and the deferred
+reinit in `loop()`. `_brokerPort` is written only together with a host that was
+accepted, so a refused host leaves the port as it was. `connect()` writes them
+only when a config rollback picks the endpoint (`mqttSessionEndpoint`),
+otherwise it dials what `begin()` or the reinit set. The port is never read
+out of `Config` at some other moment,
 so a reconnect on a changed port re-evaluates the verdict along with
 everything else `connect()` recomputes. On a non-matching port the client
 material is not attached either, so the session really is password auth and
@@ -814,7 +882,9 @@ a cert that parses, not a broker-confirmed identity.
 listener and whatever pairs devices against it pin the same number; all of
 them move together or paired devices stop being judged as paired.
 
-Source: `lib/thesada-core/src/MQTTClient.cpp::connect`.
+Dated 2026-12-05
+
+Source: `lib/thesada-core/src/MQTTClient.cpp` (`connect`, `begin`, `loop`).
 
 ### `cert.clear` opens to a password session only on a broken stored cert
 
@@ -849,11 +919,14 @@ that granted it rather than outliving a repair until the next connect.
 The fact is an explicit parameter of `cliAuthzAllowed`, not a global read from
 inside the policy header, and it is a snapshot from the last `connect()`
 attempt or `cert.apply` check rather than re-derived per command -
-re-parsing a PEM pair on every inbound CLI message is not worth the heap. Two consequences: a device whose
-WiFi `connect()` has not run carries `false` and is denied on the cellular
-session, which is the fail-closed direction; and a cert the broker revoked
+re-parsing a PEM pair on every inbound CLI message is not worth the heap. Two consequences: one
+`connect()` serves WiFi and cellular, and a device where neither it nor a
+`cert.apply` check has looked at the pair yet carries `false` and is denied,
+which is the fail-closed direction; and a cert the broker revoked
 still parses locally, so it is not broken here and `cert.clear` stays
 mTLS-only for it.
+
+Dated 2026-12-05
 
 Source: `lib/thesada-core/src/cli_authz_policy.h::cliAuthzPasswordCmdAllowed`,
 `lib/thesada-core/src/MQTTClient.cpp` (`_storedCertBroken`, `connect`,
@@ -1067,13 +1140,16 @@ Source: `lib/thesada-core/src/cert_policy.h::certSerialHex`,
 
 ### mTLS context reset between connect attempts
 
-`_wifiClient.stop()` before every reconnect releases the stale mbedtls
-context. arduino-esp32 silently keeps a half-configured context across
-failed handshakes; subsequent `setCACert` / `setCertificate` /
-`setPrivateKey` calls are no-ops on a still-allocated context. Fix
-is `stop()` first on every connect.
+`MQTTClient::connect` calls `closeSession()` before every dial. With
+`MQTT_TLS` that is `TlsClient::stop()`, which closes the transport socket and
+frees every mbedTLS context. `TlsClient::openSession` calls `stop()` again
+before it builds fresh contexts and parses the CA, client cert and key, so no
+context from a failed handshake carries into the next one.
 
-Source: `lib/thesada-core/src/MQTTClient.cpp::connect`.
+Dated 2026-12-05
+
+Source: `lib/thesada-core/src/MQTTClient.cpp` (`connect`, `closeSession`),
+`lib/thesada-core/src/TlsClient.cpp` (`openSession`, `stop`, `setupContexts`).
 
 ---
 
@@ -1294,8 +1370,10 @@ Source: `lib/thesada-core/src/web_auth_policy.h`,
 `notBefore` and `notAfter` are never checked on this firmware. Not
 "skipped when the clock is floored" - the check is compiled out
 entirely, so an expired or not-yet-valid certificate is accepted on
-every TLS client the device opens: the OTA manifest and binary fetch,
-and the MQTT broker connection, both through `WiFiClientSecure`.
+every TLS client the device opens. The OTA manifest and binary fetch
+goes through `WiFiClientSecure` on WiFi. The MQTT broker connection, and
+the OTA fetch over cellular, go through `TlsClient`, which calls the
+mbedTLS that ships with the framework.
 
 The chain: `CONFIG_MBEDTLS_HAVE_TIME_DATE` is unset in the sdkconfig of
 every arduino-esp32 variant we ship against; `mbedtls/esp_config.h`
@@ -1306,7 +1384,8 @@ turns that into `#undef MBEDTLS_HAVE_TIME_DATE`; and in
 `mbedtls_config.h` does define it - IDF overrides that through
 `MBEDTLS_CONFIG_FILE`, and arduino-esp32 ships mbedtls precompiled, so
 the sdkconfig is what governs. This is the IDF default, not a change
-we made.
+we made. The sdkconfig is not in this repo: it ships with the framework
+package PlatformIO downloads, so a clone alone cannot confirm it.
 
 What still holds: the chain of trust to the pinned CA (`setCACert`,
 `otaTlsMode` -> `OTA_TLS_VERIFIED` whenever `/ca.crt` is present) and
@@ -1321,9 +1400,12 @@ certificate issued since then as not-yet-valid and refuse both OTA and
 MQTT. Any real fix is gated on a confirmed NTP sync and must fail open
 while unsynced.
 
+Dated 2026-12-05
+
 Source: `lib/thesada-core/src/ota_verify_policy.h::otaTlsMode`,
 `lib/thesada-core/src/OTAUpdate.cpp::configureSecureClient`,
-`lib/thesada-core/src/MQTTClient.cpp` (`_wifiClient`),
+`lib/thesada-core/src/MQTTClient.cpp` (`s_tls`),
+`lib/thesada-core/src/TlsClient.cpp::setupContexts`,
 `lib/thesada-core/src/clock_floor_policy.h::CLOCK_FLOOR_SANE_EPOCH`.
 ### A wildcard `fs.rm` is gated and cannot take the two boot-critical files
 
@@ -1710,17 +1792,22 @@ any other task returns at once, so a worker that reaches a pumping wait
 never runs a line. None reaches one today: the modem hard reset, the
 pumping wait a socket failure can start, is queued for the loop task.
 
-How enforced: every new blocking loop with a per-iteration delay
->= 100 ms in core / cellular modules adds the pump call. Reviewers
-check this on PRs that introduce new wait loops. Async/state-machine
-refactors of these modules are out of scope - the pump call is the
-contract.
+How enforced: every loop in core / cellular modules that can hold the
+task for more than ~1 s adds the pump call, whatever its per-iteration
+delay. A 10 ms slice or a loop that never sleeps counts the same as a
+1 s poll. `yield()` and a watchdog feed run no shell line. The modem
+final-code wait (`cellWaitFinal`) and the cellular HTTPS body loop
+(`httpLoopService`) pump through pure helpers with host tests that fail
+when the pump is dropped. Reviewers check this on PRs that introduce new
+wait loops. Async/state-machine refactors of these modules are out of
+scope - the pump call is the contract.
 
-Dated 2026-11-18
+Dated 2026-12-05
 
 Source: `lib/thesada-core/src/Shell.cpp::pumpConsole` and call sites
-in `Watchdog.cpp` (every `waitStep`), `OTAUpdate.cpp`, `Cellular.cpp`,
-`main.cpp`.
+in `Watchdog.cpp` (every `waitStep`), `OTAUpdate.cpp`, `Cellular.cpp`
+(`waitChunked`, `httpsGet`), `main.cpp`. Helpers in `cell_at_policy.h`
+(`cellWaitFinal`) and `http_fetch_policy.h` (`httpLoopService`).
 
 ### The SD log pick is one root listing, never a 999-name probe
 
@@ -2130,10 +2217,22 @@ mbedTLS error (`shell.http_done ... tls_err=`, `enroll.post_failed tls_err=`).
 `tlsHeapYieldDue`, `tlsHeapYieldPlan`, `tlsHoldActive` and `tlsReconnectHeld`
 are host-tested in `test/test_http_fetch`.
 
+`OTAUpdate::check` drops the session under the same gate before its manifest
+fetch (`otaCheckDropsMqtt`, `ota.heap_low action=mqtt_disconnect max_alloc=`),
+on every check: periodic or forced, WiFi or cellular. It holds no reconnect,
+because `MQTTClient::loop` runs on the same loop task after `check()` returns.
+Fixed 2026-12-05: until then a periodic WiFi check refused with `heap-low`, so a board
+that sits under the gate with MQTT up (owb at 31732) updated only at boot or by
+`ota.check --force`. `otaCheckDropsMqtt` is host-tested in `test/test_ota_run`.
+Bench check on owb-debug: `ota.check_interval_s` short, each periodic check
+logs the drop and `status/ota` arrives after the reconnect.
 
-Dated 2026-11-29
+
+Dated 2026-12-05
 
 Source: `lib/thesada-core/src/http_fetch_policy.h`,
+`lib/thesada-core/src/ota_run_policy.h` (`otaCheckDropsMqtt`, `test/test_ota_run`),
+`lib/thesada-core/src/OTAUpdate.cpp::check`,
 `lib/thesada-core/src/enroll_policy.h` (`enrollTaskBudgetSpent`, `test/test_enroll_policy`),
 `lib/thesada-core/src/Shell.cpp` (`httpFetchTask`, `httpFetchRunCellular`,
 `cmd_http`, `pumpConsole`, `begin`),
@@ -2920,7 +3019,14 @@ Source: `lib/thesada-core/src/Config.cpp::writeFile`, `::writeRaw`, `::commit`,
 
 Dashboard XSS path uses `_escEl.textContent = s; return _escEl.innerHTML`
 to escape any user-influenced string before it lands in HTML. Avoids
-hand-rolling escape tables.
+hand-rolling escape tables. Error text goes through `esc()` too, since it
+can carry input back.
+
+`scripts/check-dashboard-html.sh` (in `make lint`, self-tested by
+`tests/test_dashboard_html.sh`) passes an `innerHTML` assignment (`=` or
+`+=`) only when it is string literals alone, or a reviewed statement on its
+list whose dynamic parts go through `esc()`. It reads direct assignments
+only: the `html +=` row builders and other sinks stay with review.
 
 `GET /api/files` escapes each file name into its JSON string
 (`jsonAppendEscaped`: quote, backslash and control bytes), so a name with
@@ -2928,11 +3034,12 @@ hand-rolling escape tables.
 dashboard then escapes it again for HTML. Host-tested in
 `test/test_json_payload` (names parse back).
 
-Dated 2026-11-29
+Dated 2026-12-05
 
 Source: `lib/thesada-mod-httpserver/src/dashboard.html.h` `esc` helper,
 `lib/thesada-mod-httpserver/src/HttpServer.cpp` (`/api/files`),
-`lib/thesada-core/src/json_payload_policy.h`.
+`lib/thesada-core/src/json_payload_policy.h`,
+`scripts/check-dashboard-html.sh`, `tests/test_dashboard_html.sh`.
 
 ---
 
@@ -3042,7 +3149,10 @@ password-only change compares equal. `mqttRollbackShould` reads a
 `mqtt_rb_cfg` marker that still holds a password in the current format,
 like the snapshot, so a legacy marker of the live config still rolls back.
 `mqttRollbackSessionDecide` reads the marker the same way, so a rollback whose
-persist failed still dials last-good for that session.
+persist failed still dials last-good for that session. A marker that cannot
+be read that way for lack of heap and differs from the live config is RETRY,
+never an edit, so the fallback stays (`test/test_rollback_session` with a
+failing allocator). `mqttCriticalJsonOf` out of heap is 0, never `null`.
 
 When the fallback ends on a live config with no broker, `connect()` clears
 the cached broker and dials nothing in that call
@@ -3150,15 +3260,22 @@ WiFi-only with no dead code. `MQTTClient` takes its modem socket from
 `provider.tcp` the same way.
 
 Same one-way-dependency rule as the `Shell::FSMount` registry: core
-declares the hook, the module fills it, core never imports module
-headers. Any new transport-aware shell command routes through the
-provider rather than `#include`-ing `Cellular.h`.
+declares the hook, the module fills it, and the `net.*` commands and
+`MQTTClient` include no module header. Two other core files do, each behind
+its build flag: `OTAUpdate.cpp` includes `Cellular.h` under `ENABLE_CELLULAR`
+and calls `Cellular` directly for the modem fetch and link upkeep, and
+`HeartbeatLED.cpp` includes `PowerManager.h` under `ENABLE_PMU`. Any new
+transport-aware shell command routes through the provider rather than
+`#include`-ing `Cellular.h`.
+
+Dated 2026-12-05
 
 Source: `lib/thesada-core/src/Net.h`, `Net.cpp`;
 `lib/thesada-core/src/Shell.cpp` (`cmd_ifconfig`, `cmd_ping`, `cmd_ntp`,
 `cmd_mqtt`, `cmd_http`); `lib/thesada-core/src/MQTTClient.cpp`
 (`transportWanted`, `transportClient`);
-`lib/thesada-mod-cellular/src/CellularModule.cpp::begin` (registrant).
+`lib/thesada-mod-cellular/src/CellularModule.cpp::begin` (registrant),
+`lib/thesada-core/src/OTAUpdate.cpp` (the direct include).
 
 ---
 
@@ -3254,9 +3371,21 @@ How enforced: new modules inherit optional-OFF for free (the base
 the runtime decision is observable. The test suite asserts the invariant
 (`module.status` vs `config[key].enabled`) for every module.
 
+The rule itself is `moduleGateOn` (`module_gate_policy.h`, host-tested in
+`test/test_module_gate`). Anything that advertises a module's output reads
+the same gate with the module's tier: HA discovery offers the battery
+entities only through `haBatteryDiscoveryOn`, optional-OFF like
+BatteryModule, so a config without `battery.enabled` advertises none.
+Retained battery entities an earlier build published stay at the broker
+until they are cleared there.
+
+Dated 2026-12-05
+
 Source: `lib/thesada-core/src/Module.h` (`configKey`, `coreModule`),
 `lib/thesada-core/src/ModuleRegistry.cpp::beginAll`/`loopAll`/`enabled`,
-`lib/thesada-core/src/Shell.cpp::cmd_module_status`.
+`lib/thesada-core/src/Shell.cpp::cmd_module_status`,
+`lib/thesada-core/src/module_gate_policy.h`,
+`lib/thesada-core/src/MQTTClient.cpp::publishDiscovery`.
 
 ### Core statics honour the same `<key>.enabled` gate from `main.cpp`
 
@@ -3561,7 +3690,10 @@ so a bouncing fuel gauge cannot flap it. Battery or low to mains raises
 one `power_restored` at `warn`. Every transition logs `power.state_change` and is
 saved in NVS, so a board that powered off on battery raises
 `power_restored` on the next boot with VBUS in, and a deep-sleep wake resumes
-the low cycle. One low cycle waits for an MQTT session (at most 240 s),
+the low cycle. A failed save is retried on the
+next poll and logs `power.ups_save_failed` once, then `power.ups_save_recovered`
+when a save lands, and during a pending reserve power-off on each reserve poll and
+once more before the power-off, so the deadline does not move. One low cycle waits for an MQTT session (at most 240 s),
 publishes `sensors.read`, which every sensor module turns into a reading
 on its next loop, waits 15 s and calls `SleepManager::sleepNow`. That
 holds while a pending OTA image waits for its confirm, as `sleep.enabled`

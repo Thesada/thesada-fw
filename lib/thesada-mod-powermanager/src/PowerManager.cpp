@@ -200,9 +200,11 @@ static bool reservePoll(uint32_t now) {
       break;
     }
     case PMU_RES_SHUTDOWN:
+      UpsMode::persistBattery();  // last retry of a failed save
       reserveShutdown();
       break;
     default:
+      if (_reserve.pending) UpsMode::persistBattery();  // retries a failed save
       break;
   }
   return _reserve.pending;

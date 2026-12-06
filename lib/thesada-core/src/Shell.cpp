@@ -384,7 +384,8 @@ static const char* stripPrefix(const char* path) {
 // routing.
 fs::FS* Shell::resolveFS(const char* path) {
   if (!path) return &LittleFS;
-  for (int i = 0; i < _fsMountCount; i++) {
+  const int n = __atomic_load_n(&_fsMountCount, __ATOMIC_ACQUIRE);
+  for (int i = 0; i < n; i++) {
     const FSMount& m = _fsMounts[i];
     // Match either the bare prefix (e.g. "/sd") or prefix-with-separator
     // (e.g. "/sd/log042.csv"). Anything else falls through.
@@ -442,7 +443,8 @@ const char* Shell::fsWriteRefusal(FsWrite w) {
 
 const char* Shell::stripPrefix(const char* path) {
   if (!path) return path;
-  for (int i = 0; i < _fsMountCount; i++) {
+  const int n = __atomic_load_n(&_fsMountCount, __ATOMIC_ACQUIRE);
+  for (int i = 0; i < n; i++) {
     const FSMount& m = _fsMounts[i];
     if (strncmp(path, m.prefix, m.prefixLen) == 0 &&
         (path[m.prefixLen] == '\0' || path[m.prefixLen] == '/')) {
@@ -469,7 +471,9 @@ bool Shell::registerFS(const char* prefix, fs::FS* fs, FSDfFn dfUsed, FSDfFn dfT
     Log::warn("Shell", "shell.fs_mount_failed reason=table_full");
     return false;
   }
-  _fsMounts[_fsMountCount++] = { prefix, len, fs, dfUsed, dfTotal };
+  // Slot first, count after with release: /api/file resolves on async_tcp.
+  _fsMounts[_fsMountCount] = { prefix, len, fs, dfUsed, dfTotal };
+  __atomic_store_n(&_fsMountCount, _fsMountCount + 1, __ATOMIC_RELEASE);
   Log::kvf("Shell", "shell.fs_mount prefix=%s fs=%p", prefix, (void*)fs);
   return true;
 }

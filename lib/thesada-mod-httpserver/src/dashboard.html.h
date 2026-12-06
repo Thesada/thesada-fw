@@ -346,7 +346,7 @@ function refreshState() {
       tbody.innerHTML = html || '<tr><td colspan="3" style="color:#888">No data yet - waiting for first sensor read</td></tr>';
     })
     .catch(e => {
-      tbody.innerHTML = `<tr><td colspan="3" style="color:#f88">Error: ${e.message}</td></tr>`;
+      tbody.innerHTML = '<tr><td colspan="3" style="color:#f88">Error: ' + esc(e.message) + '</td></tr>';
     });
 }
 refreshState();
@@ -381,7 +381,7 @@ async function loadConfig() {
 async function saveConfig() {
   const body = document.getElementById('cfgText').value;
   try { JSON.parse(body); } catch(e) {
-    document.getElementById('cfgMsg').innerHTML = '<span class="err">Invalid JSON: ' + e.message + '</span>';
+    document.getElementById('cfgMsg').innerHTML = '<span class="err">Invalid JSON: ' + esc(e.message) + '</span>';
     return;
   }
   const auth = await authHeader();
@@ -403,7 +403,7 @@ async function saveConfig() {
         document.getElementById('cfgMsg').textContent = 'Error: ' + r.error;
       }
     }).catch(e => {
-      document.getElementById('cfgMsg').innerHTML = '<span class="err">' + e + '</span>';
+      document.getElementById('cfgMsg').innerHTML = '<span class="err">' + esc(e) + '</span>';
     });
 }
 
@@ -678,7 +678,7 @@ async function uploadOta() {
       if (j.ok) { msg.textContent = 'Done - device rebooting… page will reload in 20s'; setTimeout(() => location.reload(), 20000); }
       else { msg.innerHTML = '<span class="err">OTA failed on device - check serial log</span>'; }
     })
-    .catch(e => { msg.innerHTML = '<span class="err">' + e + '</span>'; });
+    .catch(e => { msg.innerHTML = '<span class="err">' + esc(e) + '</span>'; });
 }
 </script>
 </body>

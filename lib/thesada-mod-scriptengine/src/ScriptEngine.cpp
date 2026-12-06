@@ -599,7 +599,7 @@ void ScriptEngine::begin() {
         }
       }, 1);
 
-  Shell::registerCommand("lua.load", "Execute a Lua file from LittleFS",
+  Shell::registerCommand("lua.load", "Execute a Lua file (/sd/... reads the SD card)",
       [](int argc, char** argv, const ShellOutput& out) {
         if (argc < 2) { out("Usage: lua.load <path>"); return; }
         // argv reaches here from serial, WS, HTTP and the MQTT CLI alike, so
@@ -607,13 +607,16 @@ void ScriptEngine::begin() {
         if (!Shell::pathSafe(argv[1])) { out("Invalid path"); return; }
         extern lua_State* gL;
         if (!gL) { out("Lua state not initialized"); return; }
-        if (!LittleFS.exists(argv[1])) {
+        // Routed like fs.*, after pathSafe: /sd/x.lua reads the card.
+        fs::FS* fs = Shell::resolveFS(argv[1]);
+        const char* fsPath = Shell::stripPrefix(argv[1]);
+        if (!fs->exists(fsPath)) {
           char msg[64];
           snprintf(msg, sizeof(msg), "%s not found", argv[1]);
           out(msg);
           return;
         }
-        File f = LittleFS.open(argv[1], "r");
+        File f = fs->open(fsPath, "r");
         if (!f) { out("Failed to open file"); return; }
         String script = f.readString();
         f.close();

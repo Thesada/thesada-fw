@@ -345,23 +345,21 @@ static uint32_t           s_lastHealthMs   = 0;
 static bool               s_linkUp         = false;
 
 // Waits up to totalMs for the final OK or error line, feeding the task
-// watchdog. It reads whole lines itself: TinyGSM's waitResponse drops a
-// partial line at each timeout, so a reply split across two slices was lost.
-// Socket URCs go to their socket. out: 1 OK, 2 error, 0 timeout.
+// watchdog and pumping the console. It reads whole lines itself: TinyGSM's
+// waitResponse drops a partial line at each timeout, so a reply split across
+// two slices was lost. Socket URCs go to their socket. Caller holds the bus.
+// out: 1 OK, 2 error, 0 timeout.
 static int waitChunked(uint32_t totalMs) {
-  CellLine<128> line;
-  const uint32_t t0 = millis();
-  while (msWithin(millis(), t0, totalMs)) {
-    while (Serial1.available()) {
-      if (!line.feed((char)Serial1.read())) continue;
-      const int code = cellFinalCode(line.buf);
-      if (code != 0) return code;
-      noteSocketUrc(line.buf);
-    }
-    delay(10);
-    esp_task_wdt_reset();
-  }
-  return 0;
+  struct Io {
+    uint32_t now() { return millis(); }
+    bool available() { return Serial1.available() > 0; }
+    char read() { return (char)Serial1.read(); }
+    void sleep(uint32_t ms) { delay(ms); }
+    void feed() { esp_task_wdt_reset(); }
+    void pump() { pumpConsoleHeld(); }
+    void urc(const char* l) { noteSocketUrc(l); }
+  } io;
+  return cellWaitFinal(io, totalMs);
 }
 
 // Consecutive failed socket opens, and consecutive failed sends, per slot.
@@ -1230,6 +1228,7 @@ bool Cellular::httpsGet(const char* host, const char* path, uint16_t port,
   enum { STATUS, HEADERS, BODY } phase = STATUS;
   char lineBuf[256];
   size_t lineLen = 0;
+  bool lineCut = false;  // a byte past lineBuf was dropped from this line
   int status = 0;
   int contentLen = -1;  // -1 = unknown / chunked / no header
   size_t bodyBytes = 0;
@@ -1245,6 +1244,12 @@ bool Cellular::httpsGet(const char* host, const char* path, uint16_t port,
   const uint32_t capT0 = millis();  // 5 min global cap
   uint32_t lastWdt  = millis();
   uint32_t lastByte = millis();
+  // The bus is taken per exchange, so the pump is not a held one.
+  struct LoopIo {
+    uint32_t now() { return millis(); }
+    void feed() { esp_task_wdt_reset(); }
+    void pump() { Shell::pumpConsole(); }
+  } loopIo;
 
   while (msWithin(millis(), capT0, 5UL * 60UL * 1000UL)) {
     if (httpReadBudgetSpent(millis() - tStart, budgetMs)) {
@@ -1254,14 +1259,9 @@ bool Cellular::httpsGet(const char* host, const char* path, uint16_t port,
       if (budgetCut) *budgetCut = true;
       return false;
     }
-    // Belt + braces: feed task watchdog every 200 ms even if the body
-    // loop never sleeps. Yield each iteration so the Arduino loop's
-    // other cooperative tasks (USB CDC, Shell pump, etc) get cycles
-    // while we're holding the AT bus for a multi-minute download.
-    if (millis() - lastWdt > 200) {
-      esp_task_wdt_reset();
-      lastWdt = millis();
-    }
+    // Watchdog every 200 ms even if the loop never sleeps, and the console
+    // every pass. yield() alone runs no shell line.
+    httpLoopService(loopIo, lastWdt);
     yield();
 
     if (phase != BODY) {
@@ -1295,15 +1295,18 @@ bool Cellular::httpsGet(const char* host, const char* path, uint16_t port,
               contentLen = atoi(lineBuf + 15);
             }
             // Chunk framing would reach the body callback and fail the SHA or the parse.
-            if (httpHeaderFramed(lineBuf)) {
+            if (httpHeaderFramed(lineBuf, lineCut)) {
               Log::kvfe(TAG, "cellular.https_get_failed reason=transfer_encoding status=%d", status);
               client.stop();
               return false;
             }
           }
           lineLen = 0;
+          lineCut = false;
+        } else if (lineLen < sizeof(lineBuf) - 1) {
+          lineBuf[lineLen++] = c;
         } else {
-          if (lineLen < sizeof(lineBuf) - 1) lineBuf[lineLen++] = c;
+          lineCut = true;
         }
       }
       continue;

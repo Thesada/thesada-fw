@@ -7,6 +7,7 @@
 #include "Log.h"
 #include "Watchdog.h"
 #include "module_begin_policy.h"
+#include "module_gate_policy.h"
 
 
 struct ModuleEntry { Module* mod; uint8_t priority; bool enabled; };
@@ -36,7 +37,7 @@ void ModuleRegistry::beginAll() {
   beginModulesFed(_count, [&cfg](uint8_t i) {
     Module* m = _entries[i].mod;
     // Gate, see Module.h: optional default off, core default on.
-    bool en = cfg[m->configKey()]["enabled"] | m->coreModule();
+    bool en = moduleGateOn(cfg[m->configKey()], m->coreModule());
     _entries[i].enabled = en;
     if (!en) {
       Log::kvf("Registry", "registry.module_skip priority=%d name=%s reason=disabled",

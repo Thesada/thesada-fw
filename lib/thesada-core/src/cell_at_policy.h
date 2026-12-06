@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "elapsed_policy.h"
 
 // in: console pumps running inside a held exchange, bus holder, calling task.
 // out: refuse the bus. The mutex is recursive, so the holder re-takes it freely.
@@ -112,5 +113,27 @@ inline int cellFinalCode(const char* line) {
   if (strcmp(line, "OK") == 0) return 1;
   if (strcmp(line, "ERROR") == 0) return 2;
   if (strncmp(line, "+CME ERROR", 10) == 0 || strncmp(line, "+CMS ERROR", 10) == 0) return 2;
+  return 0;
+}
+
+// Waits up to totalMs for the final OK or error line. Each idle slice sleeps
+// 10 ms, feeds the watchdog and pumps the console. Other lines go to io.urc.
+// io: now(), available(), read(), sleep(ms), feed(), pump(), urc(line).
+// out: 1 OK, 2 error, 0 timeout.
+template <class Io>
+int cellWaitFinal(Io& io, uint32_t totalMs) {
+  CellLine<128> line;
+  const uint32_t t0 = io.now();
+  while (msWithin(io.now(), t0, totalMs)) {
+    while (io.available()) {
+      if (!line.feed(io.read())) continue;
+      const int code = cellFinalCode(line.buf);
+      if (code != 0) return code;
+      io.urc(line.buf);
+    }
+    io.sleep(10);
+    io.feed();
+    io.pump();
+  }
   return 0;
 }

@@ -30,7 +30,6 @@
 #include <AsyncWebSocket.h>
 #include <Update.h>
 #include <LittleFS.h>
-#include <SD_MMC.h>
 #include <WiFi.h>
 #include <mbedtls/platform_util.h>
 #include <esp_timer.h>
@@ -38,6 +37,7 @@
 #include <enroll_policy.h>
 #include <config_load_policy.h>
 #include <config_write_policy.h>
+#include <file_source_policy.h>
 #include <web_snapshot_policy.h>
 #include <shell_mode_policy.h>
 #include <glob_policy.h>
@@ -419,22 +419,23 @@ static const char* _bodyOrReply(AsyncWebServerRequest* req, size_t maxBytes) {
 
 // Write len bytes to path through ".upload.tmp" in the same directory, so a
 // failed write leaves the old file. in: fs, path, body. out: bytes on disk.
-static bool _fileWriteAtomic(bool lfs, const char* path, const char* data, size_t len,
+static bool _fileWriteAtomic(fs::FS& fs, const char* path, const char* data, size_t len,
                              size_t* onDisk) {
+  const bool lfs = &fs == &LittleFS;
   char tmp[192];
   char bak[192];
   if (!uploadTmpPath(tmp, sizeof(tmp), path) ||
       !uploadStagePath(bak, sizeof(bak), path, UPLOAD_BAK_NAME)) return false;
-  File f = lfs ? LittleFS.open(tmp, FILE_WRITE) : SD_MMC.open(tmp, FILE_WRITE);
+  File f = fs.open(tmp, FILE_WRITE);
   if (!f) return false;
   size_t written = len ? f.write((const uint8_t*)data, len) : 0;
   f.close();
   // fclose does the real write and drops its result. Read the size back.
   size_t got = 0;
-  File chk = lfs ? LittleFS.open(tmp, FILE_READ) : SD_MMC.open(tmp, FILE_READ);
+  File chk = fs.open(tmp, FILE_READ);
   if (chk) { got = chk.size(); chk.close(); }
   if (!fileWriteLanded(written, got, len)) {
-    if (lfs) LittleFS.remove(tmp); else SD_MMC.remove(tmp);
+    fs.remove(tmp);
     return false;
   }
   if (lfs) {
@@ -446,10 +447,11 @@ static bool _fileWriteAtomic(bool lfs, const char* path, const char* data, size_
   // FAT cannot rename onto an existing name, so the old file is parked as
   // .upload.bak first (fatCommit). Some copy survives every failing step.
   struct SdOps {
-    bool exists(const char* p) { return SD_MMC.exists(p); }
-    bool remove(const char* p) { return SD_MMC.remove(p); }
-    bool rename(const char* a, const char* b) { return SD_MMC.rename(a, b); }
-  } sd;
+    fs::FS& fs;
+    bool exists(const char* p) { return fs.exists(p); }
+    bool remove(const char* p) { return fs.remove(p); }
+    bool rename(const char* a, const char* b) { return fs.rename(a, b); }
+  } sd{fs};
   switch (fatCommit(sd, tmp, bak, path)) {
     case FAT_COMMIT_OK:
       break;
@@ -464,6 +466,42 @@ static bool _fileWriteAtomic(bool lfs, const char* path, const char* data, size_
   }
   *onDisk = got;
   return true;
+}
+
+// Where an /api/file(s) request lands: the filesystem and the path on it.
+struct FileTarget {
+  fs::FS* fs = nullptr;
+  String  path;
+};
+
+// Route source= and path through the Shell mount registry, like fs.*, so the
+// card is reached on whichever bus SDModule mounted. littlefs is LittleFS as
+// named. in: request, pathSafe path ("/" lists a root), listing reply shape.
+// out: false with the reply sent.
+static bool _fileTargetOrReply(AsyncWebServerRequest* req, const String& path, bool listing,
+                               FileTarget& t) {
+  const AsyncWebParameter* p = req->getParam("source");
+  const FileSource src = fileSourceParse(p ? p->value().c_str() : nullptr);
+  char shellPath[192];
+  if (!fileSourceShellPath(src, path.c_str(), shellPath, sizeof(shellPath))) {
+    req->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid path\"}");
+    return false;
+  }
+  fs::FS* fs = src == FILE_SOURCE_LITTLEFS ? &LittleFS : Shell::resolveFS(shellPath);
+  if (!fileSourceServed(src, fs == &LittleFS)) {
+    if (listing) req->send(200, "application/json", "{\"error\":\"SD not mounted\"}");
+    else req->send(404, "application/json", "{\"ok\":false,\"error\":\"SD not mounted\"}");
+    return false;
+  }
+  t.fs = fs;
+  t.path = src == FILE_SOURCE_LITTLEFS ? shellPath : Shell::stripPrefix(shellPath);
+  return true;
+}
+
+// out: the filesystem mounted at the SD prefix, nullptr when no card is.
+static fs::FS* _sdFs() {
+  fs::FS* fs = Shell::resolveFS(FILE_SOURCE_SD_PREFIX);
+  return fs == &LittleFS ? nullptr : fs;
 }
 
 // Ceiling for a deferred reply. The job still runs after a 504.
@@ -949,10 +987,7 @@ void HttpServer::setupRoutes() {
     _webSnapRead(snap);
     mbedtls_platform_zeroize(snap.passCfg, sizeof(snap.passCfg));
     const char* devName = snap.devName;
-    bool sdAvail = false;
-#ifdef ENABLE_SD
-    sdAvail = SD_MMC.cardType() != CARD_NONE;
-#endif
+    const bool sdAvail = _sdFs() != nullptr;
     char buf[160];
     snprintf(buf, sizeof(buf),
       "{\"version\":\"%s\",\"build\":\"%s %s\",\"device\":\"%s\",\"sd\":%s}",
@@ -1053,7 +1088,8 @@ void HttpServer::setupRoutes() {
       req->send(200, "application/json", "{\"ok\":false,\"error\":\"read failed\"}");
       return;
     }
-    File dst = SD_MMC.open("/config_backup.json", FILE_WRITE);
+    fs::FS* sd = _sdFs();
+    File dst = sd ? sd->open("/config_backup.json", FILE_WRITE) : File();
     if (!dst) {
       src.close();
       req->send(200, "application/json", "{\"ok\":false,\"error\":\"SD write failed - is card mounted?\"}");
@@ -1226,14 +1262,11 @@ void HttpServer::setupRoutes() {
   // Query param: source=sd (default) or source=littlefs or source=scripts
   server.on("/api/files", HTTP_GET, [](AsyncWebServerRequest* req) {
     if (!_authOrReply(req)) return;
-    String src = req->hasParam("source") ? req->getParam("source")->value() : "sd";
-    bool useLFS     = (src == "littlefs");
-    bool useScripts = (src == "scripts");
-    File root = useScripts ? LittleFS.open("/scripts")
-              : useLFS     ? LittleFS.open("/")
-                           : SD_MMC.open("/");
+    FileTarget t;
+    if (!_fileTargetOrReply(req, "/", /*listing=*/true, t)) return;
+    File root = t.fs->open(t.path.c_str());
     if (!root || !root.isDirectory()) {
-      req->send(200, "application/json", (useLFS || useScripts) ? "{\"error\":\"LittleFS not mounted\"}" : "{\"error\":\"SD not mounted\"}");
+      req->send(200, "application/json", t.fs == &LittleFS ? "{\"error\":\"LittleFS not mounted\"}" : "{\"error\":\"SD not mounted\"}");
       return;
     }
     String json = "[";
@@ -1261,16 +1294,13 @@ void HttpServer::setupRoutes() {
     if (!req->hasParam("path")) { req->send(400, "text/plain", "missing path"); return; }
     String path = req->getParam("path")->value();
     if (!_pathSafe(path)) { req->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid path\"}"); return; }
-    String src = req->hasParam("source") ? req->getParam("source")->value() : "sd";
-    bool useLFS     = (src == "littlefs");
-    bool useScripts = (src == "scripts");
-    if (useScripts) path = "/scripts" + path;
-    fs::FS& rfs = (useLFS || useScripts) ? (fs::FS&)LittleFS : (fs::FS&)SD_MMC;
-    if (_sendMaskedOrReply(req, rfs, path.c_str(), path.c_str(), "text/plain")) return;
-    File f = rfs.open(path.c_str(), FILE_READ);
+    FileTarget t;
+    if (!_fileTargetOrReply(req, path, /*listing=*/false, t)) return;
+    if (_sendMaskedOrReply(req, *t.fs, t.path.c_str(), t.path.c_str(), "text/plain")) return;
+    File f = t.fs->open(t.path.c_str(), FILE_READ);
     if (!f || f.isDirectory()) { req->send(404, "text/plain", "not found"); return; }
     // Streamed whole, never clipped. The response owns f and closes it.
-    req->send(f, path, "text/plain");
+    req->send(f, t.path, "text/plain");
   });
 
   // ── DELETE /api/file?path=...&source=sd|littlefs|scripts - delete file (auth)
@@ -1283,15 +1313,14 @@ void HttpServer::setupRoutes() {
     if (!req->hasParam("path")) { req->send(400, "application/json", "{\"error\":\"missing path\"}"); return; }
     String path = req->getParam("path")->value();
     if (!_pathSafe(path)) { req->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid path\"}"); return; }
-    String src = req->hasParam("source") ? req->getParam("source")->value() : "sd";
-    bool useLFS     = (src == "littlefs");
-    bool useScripts = (src == "scripts");
-    if (useScripts) path = "/scripts" + path;
-    if (useLFS && rmPathProtected(path.c_str())) {
+    FileTarget t;
+    if (!_fileTargetOrReply(req, path, /*listing=*/false, t)) return;
+    // Keyed on the filesystem the path resolved to, not on source=.
+    if (t.fs == &LittleFS && rmPathProtected(t.path.c_str())) {
       req->send(403, "application/json", "{\"ok\":false,\"error\":\"config.json and ca.crt are protected, use fs.rm\"}");
       return;
     }
-    bool ok = (useLFS || useScripts) ? LittleFS.remove(path.c_str()) : SD_MMC.remove(path.c_str());
+    bool ok = t.fs->remove(t.path.c_str());
     req->send(200, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"delete failed\"}");
   });
 
@@ -1320,21 +1349,19 @@ void HttpServer::setupRoutes() {
       req->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid path\"}");
       return;
     }
-    String src     = req->hasParam("source") ? req->getParam("source")->value() : "sd";
-    bool   useLFS     = (src == "littlefs");
-    bool   useScripts = (src == "scripts");
-    if (useScripts) path = "/scripts" + path;
+    FileTarget t;
+    if (!_fileTargetOrReply(req, path, /*listing=*/false, t)) return;
     // The config file never takes an in-place write. Live config is untouched.
-    if (useLFS && configPathIsLive(path.c_str())) {
+    if (t.fs == &LittleFS && configPathIsLive(t.path.c_str())) {
       _configWriteOrReply(req, body, /*restart=*/false, /*fileRoute=*/true);
       return;
     }
     // Content-Length 0 is a legitimate empty file (editor cleared and saved).
     // The declared length, not strlen, so a NUL in the body is written too.
     size_t written = 0;
-    if (!_fileWriteAtomic(useLFS || useScripts, path.c_str(), body, req->contentLength(), &written)) {
-      req->send(200, "application/json", (useLFS || useScripts) ? "{\"ok\":false,\"error\":\"LittleFS write failed\"}"
-                                                                 : "{\"ok\":false,\"error\":\"SD write failed\"}");
+    if (!_fileWriteAtomic(*t.fs, t.path.c_str(), body, req->contentLength(), &written)) {
+      req->send(200, "application/json", t.fs == &LittleFS ? "{\"ok\":false,\"error\":\"LittleFS write failed\"}"
+                                                           : "{\"ok\":false,\"error\":\"SD write failed\"}");
       return;
     }
     char rmsg[64];

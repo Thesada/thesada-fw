@@ -656,7 +656,7 @@ static void loadCaCert() {
 // from the broker side. publish() queues on the ring when the broker is
 // down, so a refusal raised while disconnected still reaches the operator
 // on reconnect - do not pre-empt that with a connected() guard here.
-// in:  reason (short kebab-case identifier, e.g. "no-ca", "heap-low").
+// in:  reason (short kebab-case identifier, e.g. "no-ca", "fled-release").
 // out: none.
 static void publishOtaRefusal(const char* reason) {
   JsonObject  cfg    = Config::get();
@@ -1141,26 +1141,11 @@ void OTAUpdate::check(const char* manifestOverride, bool force) {
 
   Log::kvf(TAG, "ota.phase_change from=idle to=check force=%d", (int)force);
 
-  // On heap-constrained boards (CYD/WROOM), MQTT's TLS session fragments
-  // heap so a second TLS connection for the manifest fetch will OOM.
-  // Skip periodic checks when heap is too low - boot-time checkNow()
-  // handles OTA with clean heap before MQTT connects.
-  // Exception: --force means user explicitly wants to flash. Disconnect
-  // MQTT to free TLS buffers, letting the manifest fetch succeed on a
-  // clean heap. MQTT reconnect happens post-reboot if update applies, or
-  // in loop() if we bail out.
-  // Applies to both transports: TLS runs on the ESP32 for either. On
-  // cellular a periodic check drops the session too instead of refusing:
-  // with the WiFi stack still loaded the heap sits under the gate for the
-  // whole failover, and the reconnect is a few seconds.
-  const bool onCellular = strcmp(MQTTClient::transportName(), "cellular") == 0;
-  if (MQTTClient::connected() && ESP.getMaxAllocHeap() < 40000) {
-    if (!force && !onCellular) {
-      Log::kvfw(TAG, "ota.check_skipped reason=heap_low");
-      publishOtaRefusal("heap-low");
-      return;
-    }
-    Log::kvf(TAG, "ota.heap_low action=mqtt_disconnect");
+  // A second TLS session next to MQTT's OOMs on a fragmented heap. Drop MQTT
+  // first, MQTTClient::loop reconnects after check() returns.
+  const uint32_t maxAlloc = ESP.getMaxAllocHeap();
+  if (otaCheckDropsMqtt(MQTTClient::connected(), maxAlloc)) {
+    Log::kvf(TAG, "ota.heap_low action=mqtt_disconnect max_alloc=%u", (unsigned)maxAlloc);
     MQTTClient::dropSession();
     delay(200);  // let TCP teardown + free mbedtls context
   }
@@ -1243,7 +1228,8 @@ void OTAUpdate::check(const char* manifestOverride, bool force) {
   char statusTopic[MQTT_TOPIC_CAP];
   bool haveStatus =
       MQTTClient::formatTopic(statusTopic, sizeof(statusTopic), "%s/status/ota", prefix);
-  char statusPayload[128];
+  // A progress record. A good apply reboots, a failed one ends in one `failed` record.
+  char statusPayload[160];
   snprintf(statusPayload, sizeof(statusPayload),
            "{\"state\":\"updating\",\"from\":\"%s\",\"to\":\"%s\"}",
            FIRMWARE_VERSION, remoteVersion.c_str());
@@ -1257,9 +1243,15 @@ void OTAUpdate::check(const char* manifestOverride, bool force) {
     plannedRestart();
   } else {
     Log::error(TAG, "ota.update_failed");
-    snprintf(statusPayload, sizeof(statusPayload),
-             "{\"state\":\"failed\",\"version\":\"%s\"}", FIRMWARE_VERSION);
-    if (haveStatus) MQTTClient::publish(statusTopic, statusPayload);
+    if (haveStatus) {
+      // A manifest version too long for the record still gets the short one.
+      if (!otaFailedRecord(statusPayload, sizeof(statusPayload), FIRMWARE_VERSION,
+                           remoteVersion.c_str())) {
+        snprintf(statusPayload, sizeof(statusPayload),
+                 "{\"state\":\"failed\",\"version\":\"%s\"}", FIRMWARE_VERSION);
+      }
+      MQTTClient::publish(statusTopic, statusPayload);
+    }
   }
 }
 

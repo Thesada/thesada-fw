@@ -12,6 +12,7 @@
 #include "cli_page_policy.h"
 #include "cli_topics.h"
 #include "mqtt_topic_policy.h"
+#include "module_gate_policy.h"
 #include "cli_authz_policy.h"
 #include "Identity.h"
 #include "mqtt_rollback_policy.h"
@@ -295,7 +296,7 @@ void MQTTClient::setCellularTransport(bool active) {
   if (active && _queueCount > 0) {
     // Samples buffered during the WiFi outage are stale, and replaying
     // them all at once would crowd the first seconds on the modem link.
-    // Sensors are level-triggered and refire, alerts do not, so they stay.
+    // Sensors are level-triggered and refire. Alerts and status/ota do not, so they stay.
     const unsigned dropped =
         mqttQueueKeepAlerts(_queue, MQTT_QUEUE_SIZE, _queueHead, _queueTail, _queueCount);
     Log::kvf(TAG, "mqtt.queue_dropped reason=cellular_handoff count=%u kept=%u", dropped,
@@ -2206,8 +2207,7 @@ void MQTTClient::publishDiscovery() {
     }
   }
 
-  bool battEnabled = cfg["battery"]["enabled"] | true;
-  if (battEnabled) {
+  if (haBatteryDiscoveryOn(cfg)) {
     snprintf(uid, sizeof(uid), "%s_battery_percent", devId);
     if (formatTopic(stBuf, sizeof(stBuf), "%s/sensor/battery/percent", prefix))
       disc("sensor", uid, "Battery", stBuf, "%", "battery", "measurement");
