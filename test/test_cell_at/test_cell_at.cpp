@@ -164,6 +164,60 @@ void test_final_code_survives_a_split_line(void) {
   TEST_ASSERT_EQUAL_INT(1, code);
 }
 
+// --- final-code wait --------------------------------------------------------------
+
+// Modem side of cellWaitFinal: a byte script, a clock that moves on sleep.
+struct WaitIo {
+  uint32_t    t = 0;
+  const char* in = "";
+  uint32_t    feeds = 0, pumps = 0, urcs = 0;
+  uint32_t    lastPump = 0, maxPumpGap = 0, lastFeed = 0, maxFeedGap = 0;
+  uint32_t now() { return t; }
+  bool available() { return *in != '\0'; }
+  char read() { return *in++; }
+  void sleep(uint32_t ms) { t += ms; }
+  void feed() {
+    if (t - lastFeed > maxFeedGap) maxFeedGap = t - lastFeed;
+    lastFeed = t;
+    ++feeds;
+  }
+  void pump() {
+    if (t - lastPump > maxPumpGap) maxPumpGap = t - lastPump;
+    lastPump = t;
+    ++pumps;
+  }
+  void urc(const char*) { ++urcs; }
+};
+
+// A silent modem held the console for the whole 30 s bearer wait.
+void test_wait_pumps_the_console_through_a_silent_timeout(void) {
+  WaitIo io;
+  TEST_ASSERT_EQUAL_INT(0, cellWaitFinal(io, 30000UL));
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(30000UL, io.t);
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(2900, io.pumps);
+  TEST_ASSERT_LESS_OR_EQUAL_UINT32(10, io.maxPumpGap);
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(30000UL - 10, io.lastPump);
+}
+
+// The watchdog stays fed every slice, as before the pump.
+void test_wait_feeds_the_watchdog_every_slice(void) {
+  WaitIo io;
+  cellWaitFinal(io, 30000UL);
+  TEST_ASSERT_EQUAL_UINT32(io.pumps, io.feeds);
+  TEST_ASSERT_LESS_OR_EQUAL_UINT32(10, io.maxFeedGap);
+}
+
+void test_wait_returns_the_final_code_and_passes_urcs_on(void) {
+  WaitIo ok;
+  ok.in = "\r\n+CADATAIND: 0\r\n\r\nOK\r\n";
+  TEST_ASSERT_EQUAL_INT(1, cellWaitFinal(ok, 30000UL));
+  TEST_ASSERT_EQUAL_UINT32(1, ok.urcs);
+  TEST_ASSERT_EQUAL_UINT32(0, ok.t);
+  WaitIo err;
+  err.in = "+CME ERROR: 3\r\n";
+  TEST_ASSERT_EQUAL_INT(2, cellWaitFinal(err, 30000UL));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_console_inside_a_held_exchange_is_refused_the_bus);
@@ -182,5 +236,8 @@ int main(int, char**) {
   RUN_TEST(test_dnsgip_address_that_does_not_fit_is_refused);
   RUN_TEST(test_final_code_reads_ok_and_errors);
   RUN_TEST(test_final_code_survives_a_split_line);
+  RUN_TEST(test_wait_pumps_the_console_through_a_silent_timeout);
+  RUN_TEST(test_wait_feeds_the_watchdog_every_slice);
+  RUN_TEST(test_wait_returns_the_final_code_and_passes_urcs_on);
   return UNITY_END();
 }

@@ -17,7 +17,8 @@ public:
   static void loop();
 
   // Record battery in NVS before a reserve power-off, so the next boot with
-  // VBUS raises power_restored. in: none. out: none. No-op with UPS off.
+  // VBUS raises power_restored. A failed save is retried on each later call.
+  // in: none. out: none. With UPS off it only retries a failed save.
   static void persistBattery();
 
   // in: none. out: "off", "mains", "battery" or "low".

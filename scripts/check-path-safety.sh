@@ -21,19 +21,10 @@ cd "$(cd "$(dirname "$0")/.." && pwd)"
 
 # Reviewed dynamic call sites. Each line: the guard that makes it safe.
 ALLOWED=(
-  # GET /api/file: path checked by _pathSafe -> Shell::pathSafe in the handler
-  "lib/thesada-mod-httpserver/src/HttpServer.cpp:LittleFS.open(path.c_str(), FILE_READ)"
-  # _fileWriteAtomic: tmp is uploadTmpPath of a POST /api/file path that passed
-  # _pathSafe, so it only swaps the file name for .upload.tmp in the same dir
-  "lib/thesada-mod-httpserver/src/HttpServer.cpp:LittleFS.open(tmp, FILE_WRITE)"
-  "lib/thesada-mod-httpserver/src/HttpServer.cpp:LittleFS.open(tmp, FILE_READ)"
   # sha256File: internal callers only, fixed paths from the config schema
   "lib/thesada-core/src/MQTTClient.cpp:LittleFS.open(path, \"r\")"
-  # executeFile: called with literal /scripts/*.lua, and via lua.load which
-  # checks Shell::pathSafe on argv[1] before reaching here
+  # executeFile: called only with the literal /scripts/main.lua and rules.lua
   "lib/thesada-mod-scriptengine/src/ScriptEngine.cpp:LittleFS.open(path, \"r\")"
-  # lua.load: Shell::pathSafe(argv[1]) checked immediately above the open
-  "lib/thesada-mod-scriptengine/src/ScriptEngine.cpp:LittleFS.open(argv[1], \"r\")"
   # moveStagedConfig: cmd_mv checks Shell::pathSafe(argv[1]), and fsMoveRoute
   # sends only the root /config.json.new here
   "lib/thesada-core/src/Shell.cpp:LittleFS.open(src, \"r\")"
@@ -100,6 +91,19 @@ while IFS= read -r hit; do
 done <<EOF
 $hits
 EOF
+
+# The card is reached only through Shell::resolveFS, which knows its bus.
+# Only the SD module names the SD_MMC or SD objects.
+sdhits="$(find lib src examples -type f \
+  \( -name '*.cpp' -o -name '*.h' -o -name '*.ino' \) -not -path 'lib/thesada-mod-sd/*' \
+  -exec awk '{ l = $0; sub(/\/\/.*$/, "", l)
+    if (l ~ /(^|[^A-Za-z0-9_])(SD_MMC([^A-Za-z0-9_]|$)|SD\.[A-Za-z])/) print FILENAME ":" FNR ":" $0 }' {} + |
+  sort || true)"
+if [ -n "$sdhits" ]; then
+  printf '%s\n' "$sdhits" | sed 's/^/FAIL  /' >&2
+  echo "check-path-safety: SD card object named outside lib/thesada-mod-sd, use Shell::resolveFS(\"/sd/...\")" >&2
+  exit 1
+fi
 
 if [ "$status" -ne 0 ]; then
   cat >&2 <<'MSG'

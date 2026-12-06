@@ -85,6 +85,19 @@ inline bool httpReadBudgetSpent(uint32_t elapsedMs, uint32_t budgetMs) {
   return budgetMs != 0 && elapsedMs >= budgetMs;
 }
 
+// One pass of a long transfer loop: the watchdog at most every feedMs and the
+// console every pass, so a download never holds typed lines until it ends.
+// io: now(), feed(), pump(). lastFeed: time of the last feed, updated.
+template <class Io>
+void httpLoopService(Io& io, uint32_t& lastFeed, uint32_t feedMs = 200) {
+  const uint32_t now = io.now();
+  if (now - lastFeed > feedMs) {
+    io.feed();
+    lastFeed = now;
+  }
+  io.pump();
+}
+
 // Job owner: the shell while it waits, the fetch task once the shell gave up.
 enum : uint32_t { HTTP_JOB_RUNNING = 0, HTTP_JOB_DONE = 1, HTTP_JOB_ABANDONED = 2 };
 
@@ -117,10 +130,10 @@ class HttpSlotClaim {
   bool                   _held;
 };
 
-// in: one response header line. out: true for a Transfer-Encoding other than
-// identity (any case, trailing blanks ignored), framing the cellular reader
-// does not strip from the body.
-inline bool httpHeaderFramed(const char* line) {
+// in: one response header line, true when the reader cut it at its buffer.
+// out: true for a Transfer-Encoding other than identity (any case, trailing
+// blanks ignored) or one cut short, framing the cellular reader does not strip.
+inline bool httpHeaderFramed(const char* line, bool truncated = false) {
   static const char kName[] = "transfer-encoding:";
   if (!line) return false;
   for (size_t i = 0; i < sizeof(kName) - 1; ++i) {
@@ -128,6 +141,7 @@ inline bool httpHeaderFramed(const char* line) {
     if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     if (c != kName[i]) return false;
   }
+  if (truncated) return true;   // the dropped tail may name chunked
   const char* v = line + sizeof(kName) - 1;
   while (*v == ' ' || *v == '\t') ++v;
   size_t n = strlen(v);
