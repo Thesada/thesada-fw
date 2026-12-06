@@ -11,17 +11,23 @@
 // config equals the recorded failing candidate (rbCfg), and it differs from
 // last-good. A merely-offline broker (cur == lg) and a recovery edit made after
 // an unrelated streak (cur != rbCfg) both return false.
-inline size_t mqttCriticalJsonOf(JsonVariantConst m, char* out, size_t maxLen);
+inline size_t mqttCriticalJsonOf(JsonVariantConst m, char* out, size_t maxLen,
+                                 ArduinoJson::Allocator* alloc = nullptr, bool* noHeap = nullptr);
 
 // A snapshot written before the password left it is re-read in the current
 // format, so it compares equal to the live critical config. in: snapshot text,
-// buffer. out: bytes written, 0 when it holds no password, does not parse or fit.
-inline size_t mqttSnapshotNormalise(const char* lg, char* out, size_t maxLen) {
+// buffer, allocator (null: default), no-heap flag. out: bytes written, 0 when it
+// holds no password, does not parse or fit. *noHeap set when the heap ran out.
+inline size_t mqttSnapshotNormalise(const char* lg, char* out, size_t maxLen,
+                                    ArduinoJson::Allocator* alloc = nullptr, bool* noHeap = nullptr) {
+  if (noHeap) *noHeap = false;
   if (!lg) return 0;
-  JsonDocument d;
-  if (deserializeJson(d, lg) || !d.is<JsonObject>()) return 0;
+  JsonDocument d(alloc ? alloc : ArduinoJson::detail::DefaultAllocator::instance());
+  const DeserializationError err = deserializeJson(d, lg);
+  if (err == DeserializationError::NoMemory && noHeap) *noHeap = true;
+  if (err || !d.is<JsonObject>()) return 0;
   if (!d["password"].is<const char*>()) return 0;   // already current: compare raw
-  return mqttCriticalJsonOf(d.as<JsonVariantConst>(), out, maxLen);
+  return mqttCriticalJsonOf(d.as<JsonVariantConst>(), out, maxLen, alloc, noHeap);
 }
 
 inline bool mqttRollbackShould(const char* lgRaw, bool haveLg,
@@ -81,14 +87,18 @@ enum MqttSessionLg {
 
 // A rollback whose persist failed still dials last-good this session, as long
 // as the live critical config is the failing one it replaced. An edit since wins.
-// in: persist failed, failing candidate, live critical config, snapshot text.
+// A marker that could not be normalised for lack of heap is not an edit: RETRY.
+// in: persist failed, failing candidate, live critical config, snapshot text,
+// marker allocator (null: default).
 // out: DIAL with lg parsed and carrying a broker, RETRY on a parse out of heap.
 inline MqttSessionLg mqttRollbackSessionDecide(bool persistFailed, const char* failing, const char* cur,
-                                               const char* lgText, JsonDocument& lg) {
+                                               const char* lgText, JsonDocument& lg,
+                                               ArduinoJson::Allocator* alloc = nullptr) {
   if (!persistFailed || !failing || !*failing || !cur) return MQTT_LG_LIVE;
   char fBuf[384];
-  if (mqttSnapshotNormalise(failing, fBuf, sizeof(fBuf))) failing = fBuf;   // legacy marker
-  if (strcmp(failing, cur) != 0) return MQTT_LG_LIVE;
+  bool noHeap = false;
+  if (mqttSnapshotNormalise(failing, fBuf, sizeof(fBuf), alloc, &noHeap)) failing = fBuf;   // legacy marker
+  if (strcmp(failing, cur) != 0) return noHeap ? MQTT_LG_RETRY : MQTT_LG_LIVE;
   if (!lgText) return MQTT_LG_LIVE;
   const DeserializationError err = deserializeJson(lg, lgText);
   if (err) return err == DeserializationError::NoMemory ? MQTT_LG_RETRY : MQTT_LG_LIVE;
@@ -121,13 +131,19 @@ inline MqttEndpoint mqttSessionEndpoint(bool lastGood, bool wasFallback, const c
 // The connection-critical mqtt keys in a fixed order, so two equal configs
 // give equal strings. No password: a snapshot held a second plaintext copy on
 // a config.json device and "" on an NVS one, which a rollback could not use.
-// in: the mqtt section, buffer. out: bytes written, 0 when it does not fit.
-inline size_t mqttCriticalJsonOf(JsonVariantConst m, char* out, size_t maxLen) {
+// in: the mqtt section, buffer, allocator (null: default), no-heap flag.
+// out: bytes written, 0 when it does not fit or the heap ran out (*noHeap set).
+inline size_t mqttCriticalJsonOf(JsonVariantConst m, char* out, size_t maxLen,
+                                 ArduinoJson::Allocator* alloc, bool* noHeap) {
   if (!out || maxLen == 0) return 0;
-  JsonDocument d;
+  JsonDocument d(alloc ? alloc : ArduinoJson::detail::DefaultAllocator::instance());
   d["broker"] = m["broker"] | "";
   d["port"]   = m["port"] | 0;
   d["user"]   = m["user"] | "";
+  if (d.overflowed() || !d.is<JsonObject>()) {
+    if (noHeap) *noHeap = true;
+    return 0;
+  }
   const size_t n = serializeJson(d, out, maxLen);
   return (n > 0 && n < maxLen) ? n : 0;
 }
