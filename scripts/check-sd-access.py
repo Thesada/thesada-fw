@@ -5,7 +5,7 @@
 import re
 import sys
 
-TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+TOKEN = re.compile(r"(?:[^\W\d]|\$)[\w$]*")
 NUMBER = re.compile(r"[0-9A-Za-z_.']+")
 RAW = re.compile(r'(?:u8|[uUL])?R"([^()\\ ]{0,16})\(')
 
@@ -31,11 +31,11 @@ def code_tokens(src):
             while j < n and src[j] != c and src[j] != "\n":
                 j += 2 if src[j] == "\\" else 1
             i = j + 1
-        elif c.isalpha() or c == "_":
+        elif TOKEN.match(src, i):
             m = TOKEN.match(src, i)
             yield src.count("\n", 0, i) + 1, m.group(0)
             i = m.end()
-        elif c.isdigit():
+        elif c in "0123456789":
             i = NUMBER.match(src, i).end()
         else:
             i += 1

@@ -29,9 +29,30 @@ path = sys.argv[1]
 text_all = open(path, encoding="utf-8").read()
 scripts = [(m.start(1), m.group(1)) for m in re.finditer(r"<script[^>]*>(.*?)</script>", text_all, re.S | re.I)]
 inside = lambda pos: any(b <= pos < b + len(t) for b, t in scripts)
-# Handler values are entity-decoded, as the browser runs them.
-handlers = [(m.start(2), html.unescape(m.group(2)), len(m.group(2)))
-            for m in re.finditer(r"\son[a-z]+\s*=\s*([\"'])(.*?)\1", text_all, re.S | re.I) if not inside(m.start())]
+TAG = re.compile(r"<[A-Za-z][^\s/>]*")
+ATTR = re.compile(r"""[\s/]*([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?""")
+
+
+def tag_handlers():
+    # out: (start, entity-decoded value, raw length) of every on* attribute, tag by tag.
+    out = []
+    for t in TAG.finditer(text_all):
+        if inside(t.start()):
+            continue
+        pos = t.end()
+        while pos < len(text_all) and text_all[pos] != ">":
+            a = ATTR.match(text_all, pos)
+            if not a or a.end() == pos:
+                pos += 1
+                continue
+            v = next((g for g in (2, 3, 4) if a.group(g) is not None), 0)
+            if v and a.group(1).lower().startswith("on"):
+                out.append((a.start(v), html.unescape(a.group(v)), len(a.group(v))))
+            pos = a.end()
+    return out
+
+
+handlers = tag_handlers()
 blocks = [(b, t, len(t)) for b, t in scripts] + handlers
 JS_SPACE = "\ufeff\u00a0\u2028\u2029"
 REGEX_BEFORE = set("(,=:[!&|?{};+-*%<>~^")
@@ -155,14 +176,38 @@ def op_after(s, j):
 allowed = {" ".join(a.split()) for a in ALLOWED}
 found = bad = 0
 seen = set()
-for n, (base, src, _) in enumerate(blocks or [(0, text_all, len(text_all))]):
-    i = 0
+
+
+def check_template(n, base, src, i):
+    # in: index of the opening backtick. Each ${...} is checked as code.
+    # out: index past the closing backtick, or len(src).
+    i += 1
     while i < len(src):
+        if src[i] == "\\":
+            i += 2
+        elif src.startswith("${", i):
+            end = scan(src, i + 2, False)
+            check(n, base, src, i + 2, end - 1)
+            i = end
+        elif src[i] == "`":
+            return i + 1
+        else:
+            i += 1
+    return i
+
+
+def check(n, base, src, i, hi):
+    # Checks code in src[i:hi] of block n, which starts at base in the file.
+    global found, bad
+    while i < hi:
         j = skip_comment(src, i)
         if j >= 0:
             i = j
             continue
-        if src[i] in "'\"`":
+        if src[i] == "`":
+            i = check_template(n, base, src, i)
+            continue
+        if src[i] in "'\"":
             i = skip_string(src, i)
             continue
         if src[i] == "\\":
@@ -187,10 +232,19 @@ for n, (base, src, _) in enumerate(blocks or [(0, text_all, len(text_all))]):
         seen.update((n, i + k.start()) for k in re.finditer(NAME, src[i:end]))
         i = end
 
+
+for n, (base, src, _) in enumerate(blocks or [(0, text_all, len(text_all))]):
+    check(n, base, src, 0, len(src))
+
 # Text the scanner took for a string, comment or regex, or never scanned, hides no innerHTML.
-spans = [(b, b + raw) for b, _, raw in blocks]
-lines = [text_all.count("\n", 0, k.start()) + 1 for k in re.finditer(NAME, text_all)
-         if blocks and not any(a <= k.start() < e for a, e in spans)]
+spans = sorted((b, b + raw) for b, _, raw in blocks)
+lines = []
+if blocks:
+    # Outside the blocks, entities are decoded first, so an encoded name is found too.
+    edges = [0] + [x for s in spans for x in s] + [len(text_all)]
+    for lo, hi in zip(edges[::2], edges[1::2]):
+        lines += [text_all.count("\n", 0, lo) + html.unescape(text_all[lo:hi]).count("\n", 0, k.start()) + 1
+                  for k in re.finditer(NAME, html.unescape(text_all[lo:hi]))]
 for n, (base, src, _) in enumerate(blocks or [(0, text_all, len(text_all))]):
     lines += [text_all.count("\n", 0, base) + src.count("\n", 0, k.start()) + 1
               for k in re.finditer(NAME, src) if (n, k.start()) not in seen]

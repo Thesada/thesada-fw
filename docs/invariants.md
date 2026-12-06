@@ -1807,7 +1807,9 @@ string it still uses after the pump and never keeps the pointer across it
 the default `OSC`. Socket-failure
 recovery never runs inside a socket call: its waits pump, and the caller
 of the socket call may hold config pointers. It is always queued for the
-loop's next probe.
+loop's next probe. A queued step skips the probe period (`cellProbeDue`): a
+probe that found the bus busy retries 5 s later with a 1 s guard wait, so
+neither the step nor the loop waits a minute.
 
 How enforced: every loop in core / cellular modules that can hold the
 task for more than ~1 s adds the pump call, whatever its per-iteration
@@ -1824,7 +1826,8 @@ Dated 2026-12-05
 Source: `lib/thesada-core/src/Shell.cpp::pumpConsole` and call sites
 in `Watchdog.cpp` (every `waitStep`), `OTAUpdate.cpp`, `Cellular.cpp`
 (`waitChunked`, `httpsGet`), `main.cpp`. Helpers in `cell_at_policy.h`
-(`cellWaitFinal`) and `http_fetch_policy.h` (`httpLoopService`).
+(`cellWaitFinal`), `http_fetch_policy.h` (`httpLoopService`) and
+`cell_recover_policy.h` (`cellProbeDue`).
 
 ### The SD log pick is one root listing, never a 999-name probe
 
@@ -3041,16 +3044,17 @@ can carry input back.
 
 `scripts/check-dashboard-html.sh` (in `make lint`, self-tested by
 `tests/test_dashboard_html.sh`) passes an `innerHTML` assignment only when
-it is string literals alone, or a reviewed statement on its
-list whose dynamic parts go through `esc()`. It scans the `<script>` blocks
-and the quoted inline `on*=` handlers, aware of strings, comments and regex
-literals. Each assignment (`=`, `+=`, `||=`, `&&=`, `??=`) runs to its own
-`;`, the bracket that closes around it, or the end of its block, and a
-reviewed statement matches exactly. Handler values are entity-decoded first,
-comments may sit before the operator, and a backslash escape outside a
-string fails. Any `innerHTML` text the scan did not read as code fails too,
-so a misread string, regex or handler cannot hide one. It reads direct
-assignments only: destructuring, keys built at runtime, `outerHTML`,
+it is string literals alone, or a reviewed statement on its list whose
+dynamic parts go through `esc()`. It scans the `<script>` blocks and the
+inline `on*=` handlers, quoted or not, aware of strings, comments and regex
+literals. A template `${...}` is checked as code. Each assignment (`=`,
+`+=`, `||=`, `&&=`, `??=`) runs to its own `;`, the bracket that closes
+around it, or the end of its block, and a reviewed statement matches
+exactly. Handler values are entity-decoded first, comments may sit before
+the operator, and a backslash escape outside a string fails. Any `innerHTML`
+text the scan did not read as code fails too, so a misread string, regex or
+handler cannot hide one. It reads direct assignments only: destructuring,
+keys built at runtime, `javascript:` URLs, `outerHTML`,
 `insertAdjacentHTML`, `document.write`, the `html +=` row builders, what
 feeds an allowlisted statement, and the `esc()` definition stay with review.
 

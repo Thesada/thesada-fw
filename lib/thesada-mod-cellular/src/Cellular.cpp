@@ -951,12 +951,14 @@ void Cellular::loop() {
   if (!_started) return;
 
   uint32_t now = millis();
-  if (s_lastHealthMs != 0 && (now - s_lastHealthMs) < HEALTH_PROBE_MS) return;
+  const bool queued = s_recoverQueued.load() != CELL_RECOVER_NONE;
+  if (!cellProbeDue(s_lastHealthMs, now, HEALTH_PROBE_MS, queued)) return;
   s_lastHealthMs = now;
 
-  ATGuard g;
+  // A queued retry waits 1 s for the bus, so a long hold never stalls the loop.
+  ATGuard g(queued ? 1000UL : 30000UL);
   if (!g.ok()) {
-    Log::warn(TAG, "cellular.health_probe_skipped reason=at_bus_busy");
+    if (!queued) Log::warn(TAG, "cellular.health_probe_skipped reason=at_bus_busy");
     return;
   }
   esp_task_wdt_reset();

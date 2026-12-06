@@ -23,6 +23,9 @@ CASES = [
     ("longer identifiers", "int SD_CARD_PIN = 4; bool isSD = false;", 0),
     ("prefixed raw with quote", 'auto p = LR"(a"b)"; SD.end();', 1),
     ("u8 raw with quote", 'auto p = u8R"(")"; SD.open("/x");', 1),
+    ("non-ascii identifier", "int caf\u00e9 = 0; int SD_x = caf\u00e9;", 0),
+    ("sd after non-ascii", "int caf\u00e9 = 0; auto& c = SD;", 1),
+    ("dollar in identifier", "int a$SD = 0, SD$b = 1;", 0),
     ("prefixed raw multi-line", 'auto p = u8R"x(\nSD card\n)x";', 0),
 ]
 
