@@ -345,23 +345,21 @@ static uint32_t           s_lastHealthMs   = 0;
 static bool               s_linkUp         = false;
 
 // Waits up to totalMs for the final OK or error line, feeding the task
-// watchdog. It reads whole lines itself: TinyGSM's waitResponse drops a
-// partial line at each timeout, so a reply split across two slices was lost.
-// Socket URCs go to their socket. out: 1 OK, 2 error, 0 timeout.
+// watchdog and pumping the console. It reads whole lines itself: TinyGSM's
+// waitResponse drops a partial line at each timeout, so a reply split across
+// two slices was lost. Socket URCs go to their socket. Caller holds the bus.
+// out: 1 OK, 2 error, 0 timeout.
 static int waitChunked(uint32_t totalMs) {
-  CellLine<128> line;
-  const uint32_t t0 = millis();
-  while (msWithin(millis(), t0, totalMs)) {
-    while (Serial1.available()) {
-      if (!line.feed((char)Serial1.read())) continue;
-      const int code = cellFinalCode(line.buf);
-      if (code != 0) return code;
-      noteSocketUrc(line.buf);
-    }
-    delay(10);
-    esp_task_wdt_reset();
-  }
-  return 0;
+  struct Io {
+    uint32_t now() { return millis(); }
+    bool available() { return Serial1.available() > 0; }
+    char read() { return (char)Serial1.read(); }
+    void sleep(uint32_t ms) { delay(ms); }
+    void feed() { esp_task_wdt_reset(); }
+    void pump() { pumpConsoleHeld(); }
+    void urc(const char* l) { noteSocketUrc(l); }
+  } io;
+  return cellWaitFinal(io, totalMs);
 }
 
 // Consecutive failed socket opens, and consecutive failed sends, per slot.
@@ -371,8 +369,7 @@ static CellFailStreaks<Cellular::TCP_SLOTS> s_sendFails;
 // One stalled send retried by TlsClient counts once, not once per retry.
 static CellSendStall<Cellular::TCP_SLOTS> s_sendStall;
 
-// The task that runs activation and the probe, and a step queued off it.
-static TaskHandle_t         s_driverTask = nullptr;
+// A recovery step queued for the loop's next probe.
 static std::atomic<uint8_t> s_recoverQueued{CELL_RECOVER_NONE};
 
 // One recovery step. Caller holds the AT bus.
@@ -399,11 +396,8 @@ static void socketRecover(CellFailStreaks<Cellular::TCP_SLOTS>& streaks, uint8_t
   // this modem: probe on the next loop instead of up to a minute later.
   s_lastHealthMs = 0;
   if (step == CELL_RECOVER_NONE) return;
-  if (cellRecoverHere(xTaskGetCurrentTaskHandle(), s_driverTask)) {
-    socketRecoverRun(step);
-    return;
-  }
-  // A worker task (net.http) leaves the long steps to the loop's next probe.
+  // Never run here: its waits pump the console inside a socket call, and the
+  // caller may hold config pointers that a typed line frees.
   s_recoverQueued.fetch_or(step);
   Log::kvfw(TAG, "cellular.socket_recover_queued action=%s",
             step == CELL_RECOVER_RESET ? "hard_reset" : "bearer_recycle");
@@ -528,6 +522,20 @@ bool Cellular::wakeModem() {
 
 // ---------------------------------------------------------------------------
 
+// The configured APN, copied: a console line pumped in a modem wait can
+// rewrite the config and free the string. 3GPP caps an APN at 100 octets.
+// Static, not stack: only the AT bus holder calls it. out: the copy.
+static const char* cellApnCopy() {
+  static char apn[101];
+  const char* cfg = Config::get()["cellular"]["apn"] | "OSC";
+  const int   n   = snprintf(apn, sizeof(apn), "%s", cfg);
+  if (n < 0 || (size_t)n >= sizeof(apn)) {
+    Log::kvfw(TAG, "cellular.apn_refused reason=too_long len=%u", (unsigned)strlen(cfg));
+    snprintf(apn, sizeof(apn), "%s", "OSC");
+  }
+  return apn;
+}
+
 // Radio configuration block of the network bring-up: CFUN power-cycle,
 // network/preferred-mode select, APN (CGDCONT/CNCFG), CEREG/CGREG URC
 // enable, then a configurable RF-settle delay before registration is
@@ -537,9 +545,8 @@ bool Cellular::wakeModem() {
 // The CFUN waits + RF settle are chunked so the task watchdog stays fed;
 // the whole sequence is one ~40 s burst that otherwise blocks > TWDT.
 void Cellular::radioConfigure() {
-  JsonObject  cfg        = Config::get();
-  const char* apn        = cfg["cellular"]["apn"]          | "OSC";
-  uint32_t    rfSettleMs = cfg["cellular"]["rf_settle_ms"] | 15000;
+  const char* apn = cellApnCopy();
+  uint32_t rfSettleMs = Config::get()["cellular"]["rf_settle_ms"] | 15000;
 
   Log::info(TAG, "cellular.radio_configure");
   modem.sendAT("+CFUN=0");
@@ -621,8 +628,7 @@ int Cellular::pollRegistration() {
 // Falls back to TinyGSM gprsConnect() if the direct CNACT does not
 // confirm. Caller owns the AT bus. Returns true once isGprsConnected().
 bool Cellular::activateBearer() {
-  JsonObject  cfg = Config::get();
-  const char* apn = cfg["cellular"]["apn"] | "OSC";
+  const char* apn = cellApnCopy();
 
   Log::info(TAG, "cellular.bearer_activate");
   if (!modem.isGprsConnected()) {
@@ -797,7 +803,6 @@ static uint32_t s_lastRegPoll  = 0;  // millis() of the last registration read
 // caller contract. Each phase takes its own short-lived ATGuard so the
 // AT bus is free between phases and other module loops keep ticking.
 Cellular::ActStatus Cellular::tickActivation() {
-  s_driverTask = xTaskGetCurrentTaskHandle();
   // Already fully up (re-entry after a WiFi-recovery yield): nothing to do.
   if (_started) { s_actPhase = ActPhase::INIT; return ActStatus::DONE; }
 
@@ -844,15 +849,16 @@ Cellular::ActStatus Cellular::tickActivation() {
         s_actPhase = ActPhase::INIT;
         return ActStatus::FAILED;
       }
-      JsonObject  cfg = Config::get();
-      const char* pin = cfg["cellular"]["sim_pin"] | "";
-      if (strlen(pin) > 0 && modem.getSimStatus() == SIM_LOCKED) {
-        if (!modem.simUnlock(pin)) {
-          Log::error(TAG, "cellular.sim_unlock_failed");
-          s_actPhase = ActPhase::INIT;
-          return ActStatus::FAILED;
+      {
+        const char* pin = Config::get()["cellular"]["sim_pin"] | "";
+        if (strlen(pin) > 0 && modem.getSimStatus() == SIM_LOCKED) {
+          if (!modem.simUnlock(pin)) {
+            Log::error(TAG, "cellular.sim_unlock_failed");
+            s_actPhase = ActPhase::INIT;
+            return ActStatus::FAILED;
+          }
+          Log::info(TAG, "cellular.sim_unlocked");
         }
-        Log::info(TAG, "cellular.sim_unlocked");
       }
       if (modem.getSimStatus() != SIM_READY) {
         // CFUN=0 (minimum functionality) takes the SIM down with the radio.
@@ -942,7 +948,6 @@ Cellular::ActStatus Cellular::tickActivation() {
 // checks registration + bearer and samples CSQ. On loss it clears
 // _started and CellularModule re-runs activation.
 void Cellular::loop() {
-  s_driverTask = xTaskGetCurrentTaskHandle();
   if (!_started) return;
 
   uint32_t now = millis();
@@ -956,7 +961,7 @@ void Cellular::loop() {
   }
   esp_task_wdt_reset();
 
-  // A recycle or reset that a socket failure on another task queued.
+  // A recycle or reset that a socket failure queued.
   const uint8_t step = cellRecoverPick(s_recoverQueued.exchange(CELL_RECOVER_NONE));
   if (step != CELL_RECOVER_NONE) {
     socketRecoverRun(step);
@@ -1230,6 +1235,7 @@ bool Cellular::httpsGet(const char* host, const char* path, uint16_t port,
   enum { STATUS, HEADERS, BODY } phase = STATUS;
   char lineBuf[256];
   size_t lineLen = 0;
+  bool lineCut = false;  // a byte past lineBuf was dropped from this line
   int status = 0;
   int contentLen = -1;  // -1 = unknown / chunked / no header
   size_t bodyBytes = 0;
@@ -1245,6 +1251,12 @@ bool Cellular::httpsGet(const char* host, const char* path, uint16_t port,
   const uint32_t capT0 = millis();  // 5 min global cap
   uint32_t lastWdt  = millis();
   uint32_t lastByte = millis();
+  // The bus is taken per exchange, so the pump is not a held one.
+  struct LoopIo {
+    uint32_t now() { return millis(); }
+    void feed() { esp_task_wdt_reset(); }
+    void pump() { Shell::pumpConsole(); }
+  } loopIo;
 
   while (msWithin(millis(), capT0, 5UL * 60UL * 1000UL)) {
     if (httpReadBudgetSpent(millis() - tStart, budgetMs)) {
@@ -1254,14 +1266,9 @@ bool Cellular::httpsGet(const char* host, const char* path, uint16_t port,
       if (budgetCut) *budgetCut = true;
       return false;
     }
-    // Belt + braces: feed task watchdog every 200 ms even if the body
-    // loop never sleeps. Yield each iteration so the Arduino loop's
-    // other cooperative tasks (USB CDC, Shell pump, etc) get cycles
-    // while we're holding the AT bus for a multi-minute download.
-    if (millis() - lastWdt > 200) {
-      esp_task_wdt_reset();
-      lastWdt = millis();
-    }
+    // Watchdog every 200 ms even if the loop never sleeps, and the console
+    // every pass. yield() alone runs no shell line.
+    httpLoopService(loopIo, lastWdt);
     yield();
 
     if (phase != BODY) {
@@ -1295,15 +1302,18 @@ bool Cellular::httpsGet(const char* host, const char* path, uint16_t port,
               contentLen = atoi(lineBuf + 15);
             }
             // Chunk framing would reach the body callback and fail the SHA or the parse.
-            if (httpHeaderFramed(lineBuf)) {
+            if (httpHeaderFramed(lineBuf, lineCut)) {
               Log::kvfe(TAG, "cellular.https_get_failed reason=transfer_encoding status=%d", status);
               client.stop();
               return false;
             }
           }
           lineLen = 0;
+          lineCut = false;
+        } else if (lineLen < sizeof(lineBuf) - 1) {
+          lineBuf[lineLen++] = c;
         } else {
-          if (lineLen < sizeof(lineBuf) - 1) lineBuf[lineLen++] = c;
+          lineCut = true;
         }
       }
       continue;
