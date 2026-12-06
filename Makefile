@@ -99,11 +99,12 @@ test-lua: ## Lua rules harness against the mocked bindings
 	$(LUA) tests/lua/run_all.lua
 
 .PHONY: test-gates
-test-gates: ## Self-test the invariant-ledger gate and the release tag check (CI runs both in the invariant-ledger job), then the manifest signed-bytes encoder and the dashboard HTML gate
+test-gates: ## Self-test the invariant-ledger gate and the release tag check (CI runs both in the invariant-ledger job), then the manifest signed-bytes encoder, the dashboard HTML gate and the SD access gate
 	./tests/test_invariant_ledger.sh
 	./tests/test_release_target.sh
 	python3 tests/test_manifest_sig.py
 	./tests/test_dashboard_html.sh
+	python3 tests/test_sd_access.py
 
 .PHONY: coverage
 coverage: ## Per-file line-coverage floors from scripts/coverage-floors.txt

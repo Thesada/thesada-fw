@@ -369,8 +369,7 @@ static CellFailStreaks<Cellular::TCP_SLOTS> s_sendFails;
 // One stalled send retried by TlsClient counts once, not once per retry.
 static CellSendStall<Cellular::TCP_SLOTS> s_sendStall;
 
-// The task that runs activation and the probe, and a step queued off it.
-static TaskHandle_t         s_driverTask = nullptr;
+// A recovery step queued for the loop's next probe.
 static std::atomic<uint8_t> s_recoverQueued{CELL_RECOVER_NONE};
 
 // One recovery step. Caller holds the AT bus.
@@ -397,11 +396,8 @@ static void socketRecover(CellFailStreaks<Cellular::TCP_SLOTS>& streaks, uint8_t
   // this modem: probe on the next loop instead of up to a minute later.
   s_lastHealthMs = 0;
   if (step == CELL_RECOVER_NONE) return;
-  if (cellRecoverHere(xTaskGetCurrentTaskHandle(), s_driverTask)) {
-    socketRecoverRun(step);
-    return;
-  }
-  // A worker task (net.http) leaves the long steps to the loop's next probe.
+  // Never run here: its waits pump the console inside a socket call, and the
+  // caller may hold config pointers that a typed line frees.
   s_recoverQueued.fetch_or(step);
   Log::kvfw(TAG, "cellular.socket_recover_queued action=%s",
             step == CELL_RECOVER_RESET ? "hard_reset" : "bearer_recycle");
@@ -526,6 +522,20 @@ bool Cellular::wakeModem() {
 
 // ---------------------------------------------------------------------------
 
+// The configured APN, copied: a console line pumped in a modem wait can
+// rewrite the config and free the string. 3GPP caps an APN at 100 octets.
+// Static, not stack: only the AT bus holder calls it. out: the copy.
+static const char* cellApnCopy() {
+  static char apn[101];
+  const char* cfg = Config::get()["cellular"]["apn"] | "OSC";
+  const int   n   = snprintf(apn, sizeof(apn), "%s", cfg);
+  if (n < 0 || (size_t)n >= sizeof(apn)) {
+    Log::kvfw(TAG, "cellular.apn_refused reason=too_long len=%u", (unsigned)strlen(cfg));
+    snprintf(apn, sizeof(apn), "%s", "OSC");
+  }
+  return apn;
+}
+
 // Radio configuration block of the network bring-up: CFUN power-cycle,
 // network/preferred-mode select, APN (CGDCONT/CNCFG), CEREG/CGREG URC
 // enable, then a configurable RF-settle delay before registration is
@@ -535,9 +545,8 @@ bool Cellular::wakeModem() {
 // The CFUN waits + RF settle are chunked so the task watchdog stays fed;
 // the whole sequence is one ~40 s burst that otherwise blocks > TWDT.
 void Cellular::radioConfigure() {
-  JsonObject  cfg        = Config::get();
-  const char* apn        = cfg["cellular"]["apn"]          | "OSC";
-  uint32_t    rfSettleMs = cfg["cellular"]["rf_settle_ms"] | 15000;
+  const char* apn = cellApnCopy();
+  uint32_t rfSettleMs = Config::get()["cellular"]["rf_settle_ms"] | 15000;
 
   Log::info(TAG, "cellular.radio_configure");
   modem.sendAT("+CFUN=0");
@@ -619,8 +628,7 @@ int Cellular::pollRegistration() {
 // Falls back to TinyGSM gprsConnect() if the direct CNACT does not
 // confirm. Caller owns the AT bus. Returns true once isGprsConnected().
 bool Cellular::activateBearer() {
-  JsonObject  cfg = Config::get();
-  const char* apn = cfg["cellular"]["apn"] | "OSC";
+  const char* apn = cellApnCopy();
 
   Log::info(TAG, "cellular.bearer_activate");
   if (!modem.isGprsConnected()) {
@@ -795,7 +803,6 @@ static uint32_t s_lastRegPoll  = 0;  // millis() of the last registration read
 // caller contract. Each phase takes its own short-lived ATGuard so the
 // AT bus is free between phases and other module loops keep ticking.
 Cellular::ActStatus Cellular::tickActivation() {
-  s_driverTask = xTaskGetCurrentTaskHandle();
   // Already fully up (re-entry after a WiFi-recovery yield): nothing to do.
   if (_started) { s_actPhase = ActPhase::INIT; return ActStatus::DONE; }
 
@@ -842,15 +849,16 @@ Cellular::ActStatus Cellular::tickActivation() {
         s_actPhase = ActPhase::INIT;
         return ActStatus::FAILED;
       }
-      JsonObject  cfg = Config::get();
-      const char* pin = cfg["cellular"]["sim_pin"] | "";
-      if (strlen(pin) > 0 && modem.getSimStatus() == SIM_LOCKED) {
-        if (!modem.simUnlock(pin)) {
-          Log::error(TAG, "cellular.sim_unlock_failed");
-          s_actPhase = ActPhase::INIT;
-          return ActStatus::FAILED;
+      {
+        const char* pin = Config::get()["cellular"]["sim_pin"] | "";
+        if (strlen(pin) > 0 && modem.getSimStatus() == SIM_LOCKED) {
+          if (!modem.simUnlock(pin)) {
+            Log::error(TAG, "cellular.sim_unlock_failed");
+            s_actPhase = ActPhase::INIT;
+            return ActStatus::FAILED;
+          }
+          Log::info(TAG, "cellular.sim_unlocked");
         }
-        Log::info(TAG, "cellular.sim_unlocked");
       }
       if (modem.getSimStatus() != SIM_READY) {
         // CFUN=0 (minimum functionality) takes the SIM down with the radio.
@@ -940,7 +948,6 @@ Cellular::ActStatus Cellular::tickActivation() {
 // checks registration + bearer and samples CSQ. On loss it clears
 // _started and CellularModule re-runs activation.
 void Cellular::loop() {
-  s_driverTask = xTaskGetCurrentTaskHandle();
   if (!_started) return;
 
   uint32_t now = millis();
@@ -954,7 +961,7 @@ void Cellular::loop() {
   }
   esp_task_wdt_reset();
 
-  // A recycle or reset that a socket failure on another task queued.
+  // A recycle or reset that a socket failure queued.
   const uint8_t step = cellRecoverPick(s_recoverQueued.exchange(CELL_RECOVER_NONE));
   if (step != CELL_RECOVER_NONE) {
     socketRecoverRun(step);
