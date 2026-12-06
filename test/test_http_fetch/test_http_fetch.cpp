@@ -212,6 +212,15 @@ void test_transfer_encoding_header_is_refused(void) {
   TEST_ASSERT_FALSE(httpHeaderFramed(nullptr));
 }
 
+// A Transfer-Encoding line cut at the line buffer is refused, never read as its prefix.
+void test_transfer_encoding_truncated_is_refused(void) {
+  TEST_ASSERT_TRUE(httpHeaderFramed("Transfer-Encoding: identity", true));
+  TEST_ASSERT_TRUE(httpHeaderFramed("transfer-encoding: identity      ", true));
+  TEST_ASSERT_FALSE(httpHeaderFramed("Transfer-Encoding: identity", false));
+  TEST_ASSERT_FALSE(httpHeaderFramed("Content-Length: 1024", true));
+  TEST_ASSERT_FALSE(httpHeaderFramed("Transfer-Encodin", true));
+}
+
 // A claim held by a heap job frees the slot when whoever owns the job deletes it.
 struct ClaimJob {
   explicit ClaimJob(std::atomic<uint32_t>& b) : claim(b) {}
@@ -229,8 +238,54 @@ void test_claim_in_a_job_lives_as_long_as_the_job(void) {
   TEST_ASSERT_EQUAL_UINT32(0, busy.load());
 }
 
+// --- long transfer loop service ----------------------------------------------------
+
+struct LoopIo {
+  uint32_t t = 0;
+  uint32_t feeds = 0, pumps = 0;
+  uint32_t lastFeed = 0, maxFeedGap = 0;
+  uint32_t now() { return t; }
+  void feed() {
+    if (t - lastFeed > maxFeedGap) maxFeedGap = t - lastFeed;
+    lastFeed = t;
+    ++feeds;
+  }
+  void pump() { ++pumps; }
+};
+
+// The cellular body loop held typed lines for up to its 5 min cap.
+void test_loop_service_pumps_the_console_every_pass(void) {
+  LoopIo   io;
+  uint32_t last = 0;
+  uint32_t passes = 0;
+  for (; io.t < 5UL * 60UL * 1000UL; io.t += 20, ++passes) httpLoopService(io, last);
+  TEST_ASSERT_EQUAL_UINT32(passes, io.pumps);
+}
+
+// Data flowing back to back: no sleep between passes, still one pump each.
+void test_loop_service_pumps_while_data_flows(void) {
+  LoopIo   io;
+  uint32_t last = 0;
+  for (int i = 0; i < 500; ++i) httpLoopService(io, last);
+  TEST_ASSERT_EQUAL_UINT32(500, io.pumps);
+  TEST_ASSERT_EQUAL_UINT32(0, io.feeds);
+}
+
+// The watchdog cadence is the 200 ms the loop had before the pump.
+void test_loop_service_feeds_the_watchdog_every_200_ms(void) {
+  LoopIo   io;
+  uint32_t last = 0;
+  for (; io.t < 60000UL; io.t += 20) httpLoopService(io, last);
+  TEST_ASSERT_LESS_OR_EQUAL_UINT32(220, io.maxFeedGap);
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(60000UL / 220, io.feeds);
+  TEST_ASSERT_LESS_OR_EQUAL_UINT32(60000UL / 200, io.feeds);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
+  RUN_TEST(test_loop_service_pumps_the_console_every_pass);
+  RUN_TEST(test_loop_service_pumps_while_data_flows);
+  RUN_TEST(test_loop_service_feeds_the_watchdog_every_200_ms);
   RUN_TEST(test_keep_counts_every_byte_and_stops_copying_at_the_cap);
   RUN_TEST(test_budget_holds_the_read_open_inside_it);
   RUN_TEST(test_budget_stops_the_read_once_spent);
@@ -250,6 +305,7 @@ int main(int, char**) {
   RUN_TEST(test_tls_yield_plan);
   RUN_TEST(test_tls_reconnect_held_by_pin);
   RUN_TEST(test_transfer_encoding_header_is_refused);
+  RUN_TEST(test_transfer_encoding_truncated_is_refused);
   RUN_TEST(test_claim_in_a_job_lives_as_long_as_the_job);
   return UNITY_END();
 }

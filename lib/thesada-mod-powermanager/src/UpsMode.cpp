@@ -26,16 +26,21 @@ static uint32_t  _cycleAt   = 0;      // millis() the low cycle began
 static uint32_t  _readAt    = 0;
 static bool      _readAsked = false;
 static bool      _sleepLogged = false;
+static bool      _saveDue   = false;  // last save failed: retry on the next poll
 
 // Persist the state so a power-off on battery reports restored on the next boot.
+// A failed save leaves _saveDue set for the next poll to retry. Logs once per failure run.
 static void saveState() {
+  const bool wasDue = _saveDue;
   Preferences prefs;
-  if (!prefs.begin(NVS_NS, false)) {
-    Log::kvfw(TAG, "power.ups_save_failed state=%s", upsPowerName(_state.power));
-    return;
+  if (prefs.begin(NVS_NS, false)) {
+    _saveDue = prefs.putUChar(NVS_KEY, (uint8_t)_state.power) == 0;
+    prefs.end();
+  } else {
+    _saveDue = true;
   }
-  prefs.putUChar(NVS_KEY, (uint8_t)_state.power);
-  prefs.end();
+  if (_saveDue && !wasDue) Log::kvfw(TAG, "power.ups_save_failed state=%s", upsPowerName(_state.power));
+  if (!_saveDue && wasDue) Log::kvf(TAG, "power.ups_save_recovered state=%s", upsPowerName(_state.power));
 }
 
 // in: none. out: persisted state, mains when unset or unreadable.
@@ -149,15 +154,20 @@ void UpsMode::loop() {
     _lastPoll = now;
     UpsPower from = _state.power;
     int pct = PowerManager::getPercent();
+    const bool retry = _saveDue;
     onEvent(upsStep(_cfg, _state, PowerManager::vbusPresent(), pct), from, pct, now);
+    if (retry && _saveDue) saveState();
   }
   if (_state.power == UPS_LOW) runCycle(now);
 }
 
 void UpsMode::persistBattery() {
-  if (!upsReserveOnBattery(_cfg, _state)) return;
-  Log::kvfw(TAG, "power.state_change from=mains to=battery reason=reserve_reached");
-  saveState();
+  if (upsReserveOnBattery(_cfg, _state)) {
+    Log::kvfw(TAG, "power.state_change from=mains to=battery reason=reserve_reached");
+    saveState();
+  } else if (_saveDue) {
+    saveState();
+  }
 }
 
 const char* UpsMode::stateName() {

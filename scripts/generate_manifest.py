@@ -1,5 +1,49 @@
-Import("env")
 import hashlib, json, re, os
+
+try:
+    Import("env")
+except NameError:
+    env = None
+
+# Signed-bytes encoding for a manifest signature. Must match otaSigEncode in
+# lib/thesada-core/src/ota_sig_policy.h byte for byte (shared vector in tests/).
+SIG_DOMAIN = b"thesada-ota-manifest-v1\x00"
+SIG_FIELD_MAX = 64
+SIG_SIZE_MAX = 0xFFFFFFFF
+_SIG_FIELD_RE = re.compile(r"[A-Za-z0-9._-]+")
+_SIG_VERSION_RE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)")
+_SIG_SHA_RE = re.compile(r"[0-9A-Fa-f]{64}")
+_SIG_INT_MAX = 0x7FFFFFFF
+
+
+def encode_signed_bytes(alg, key_id, target, version, size, sha256):
+    """Bytes a manifest signature covers: domain tag, then alg, key_id, target
+    and version each as a one-byte length and ASCII, size as u32 big-endian and
+    sha256 as 32 raw bytes. url is left out so a mirror can rewrite it.
+
+    in:  the manifest fields. out: bytes. Raises ValueError on a field the
+    device encoder would refuse.
+    """
+    out = bytearray(SIG_DOMAIN)
+    for name, value in (("alg", alg), ("key_id", key_id), ("target", target),
+                        ("version", version)):
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"{name} missing")
+        if len(value) > SIG_FIELD_MAX or not _SIG_FIELD_RE.fullmatch(value):
+            raise ValueError(f"{name} malformed")
+        out.append(len(value))
+        out += value.encode("ascii")
+    m = _SIG_VERSION_RE.fullmatch(version)
+    if not m or any(int(g) > _SIG_INT_MAX for g in m.groups()):
+        raise ValueError("version malformed")
+    if isinstance(size, bool) or not isinstance(size, int) or not 0 < size <= SIG_SIZE_MAX:
+        raise ValueError("size out of range")
+    out += size.to_bytes(4, "big")
+    if not isinstance(sha256, str) or not _SIG_SHA_RE.fullmatch(sha256):
+        raise ValueError("sha256 malformed")
+    out += bytes.fromhex(sha256)
+    return bytes(out)
+
 
 def generate_manifest(source, target, env):
     """Generate firmware.json manifest with SHA256 hash after build.
@@ -63,4 +107,5 @@ def generate_manifest(source, target, env):
     print(f"  sha256:  {digest}")
     print(f"  size:    {bin_size} bytes")
 
-env.AddPostAction("$BUILD_DIR/${PROGNAME}.bin", generate_manifest)
+if env is not None:
+    env.AddPostAction("$BUILD_DIR/${PROGNAME}.bin", generate_manifest)
