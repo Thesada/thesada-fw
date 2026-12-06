@@ -67,6 +67,8 @@ printf '%s\n' "<a title=\"onx=\" onclick=\"el.inner&#72;TML=location.hash\">x</a
 expect "on= inside another attribute value" 1 "$tmp/attr-value.h" "unreviewed innerHTML"
 printf '%s\n' "<script>el.innerHTML = 'a';</script>" "<p>el.inner&#72;TML</p>" >"$tmp/encoded-text.h"
 expect "encoded name outside a block" 1 "$tmp/encoded-text.h" "outside scanned code"
+printf '%s\n' "<button onclick=\"el.innerHTML='<span onclick=\\u0061()>x</span>'\">x</button>" >"$tmp/tag-in-value.h"
+expect "tag inside an attribute value" 0 "$tmp/tag-in-value.h"
 printf '%s\n' "<script>" "const r = a / b / c; el.innerHTML = '<b>' + 'x';" "</script>" >"$tmp/div.h"
 expect "division is not a regex" 0 "$tmp/div.h"
 printf '%s\n' "<script>" "x = \`\${(el.innerHTML = 'a')}\`;" "</script>" >"$tmp/sub-lit.h"

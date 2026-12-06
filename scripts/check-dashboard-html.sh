@@ -35,9 +35,9 @@ ATTR = re.compile(r"""[\s/]*([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>
 
 def tag_handlers():
     # out: (start, entity-decoded value, raw length) of every on* attribute, tag by tag.
-    out = []
+    out, done = [], 0
     for t in TAG.finditer(text_all):
-        if inside(t.start()):
+        if t.start() < done or inside(t.start()):
             continue
         pos = t.end()
         while pos < len(text_all) and text_all[pos] != ">":
@@ -49,6 +49,7 @@ def tag_handlers():
             if v and a.group(1).lower().startswith("on"):
                 out.append((a.start(v), html.unescape(a.group(v)), len(a.group(v))))
             pos = a.end()
+        done = pos
     return out
 
 

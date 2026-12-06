@@ -3050,11 +3050,12 @@ inline `on*=` handlers, quoted or not, aware of strings, comments and regex
 literals. A template `${...}` is checked as code. Each assignment (`=`,
 `+=`, `||=`, `&&=`, `??=`) runs to its own `;`, the bracket that closes
 around it, or the end of its block, and a reviewed statement matches
-exactly. Handler values are entity-decoded first, comments may sit before
-the operator, and a backslash escape outside a string fails. Any `innerHTML`
-text the scan did not read as code fails too, so a misread string, regex or
-handler cannot hide one. It reads direct assignments only: destructuring,
-keys built at runtime, `javascript:` URLs, `outerHTML`,
+exactly. Handlers are read tag by tag, so markup inside an attribute value
+is not a tag, and their values are entity-decoded first, comments may sit
+before the operator, and a backslash escape outside a string fails. Any
+`innerHTML` text the scan did not read as code fails too, so a misread
+string, regex or handler cannot hide one. It reads direct assignments only:
+destructuring, keys built at runtime, `javascript:` URLs, `outerHTML`,
 `insertAdjacentHTML`, `document.write`, the `html +=` row builders, what
 feeds an allowlisted statement, and the `esc()` definition stay with review.
 
@@ -3064,7 +3065,7 @@ feeds an allowlisted statement, and the `esc()` definition stay with review.
 dashboard then escapes it again for HTML. Host-tested in
 `test/test_json_payload` (names parse back).
 
-Dated 2026-12-05
+Dated 2026-12-06
 
 Source: `lib/thesada-mod-httpserver/src/dashboard.html.h` `esc` helper,
 `lib/thesada-mod-httpserver/src/HttpServer.cpp` (`/api/files`),
