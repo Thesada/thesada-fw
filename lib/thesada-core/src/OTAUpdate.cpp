@@ -1303,7 +1303,7 @@ bool OTAUpdate::fetchManifest(const char* url,
   size_t      sz = doc["size"]   | (size_t)0;
 
   if (!otaManifestValid(v, u, s)) {
-    Log::error(TAG, "ota.manifest_invalid missing=version_url_sha256");
+    Log::error(TAG, "ota.manifest_invalid reason=missing_field_or_version_chars");
     return false;
   }
 

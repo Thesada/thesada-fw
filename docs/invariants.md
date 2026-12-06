@@ -93,8 +93,11 @@ on async_tcp.
 How enforced: core does not depend on the SD module (one-way: SD
 module depends on core). Modules call `Shell::registerFS` in their
 own `begin()` after mount; core never imports SD-mod headers.
-`scripts/check-path-safety.sh` fails on `SD_MMC` or an `SD.` call
-outside `lib/thesada-mod-sd`, comments aside.
+`scripts/check-path-safety.sh` fails on any `SD` or `SD_MMC` token
+outside `lib/thesada-mod-sd`, aliases and `SD .open` included, comments and
+string literals aside (`scripts/check-sd-access.py`, self-tested by
+`tests/test_sd_access.py`). `source=littlefs` paths go to LittleFS as given,
+with no length cap beyond `pathSafe`.
 
 Dated 2026-12-05
 
@@ -272,7 +275,10 @@ accumulation stays in OTAUpdate.cpp and is not host-tested.
 (`otaParseVersion`). Partial (`1.2`), signed (`-1.0.0`), trailing junk
 (`1.2.3x`), empty, or overflow fields make the predicate return false.
 A malformed local no longer makes every remote look newer. `force` still
-bypasses via `otaShouldUpdate`.
+bypasses via `otaShouldUpdate`, but `otaManifestValid` refuses a manifest
+whose version holds a character outside `[0-9A-Za-z._+-]` or runs past
+`OTA_VERSION_MAX` (32) characters (`ota.manifest_invalid`), so the
+up-to-date, `updating` and failed status records stay valid JSON.
 
 How enforced: host tests in `test/test_ota_verify`. Coverage floor 95% on
 `ota_verify_policy.h`.
@@ -1789,8 +1795,21 @@ that holds the AT bus pumps through `pumpConsoleHeld`, and a line typed
 there that needs the bus is refused it (see the AT bus entry). The pump runs
 only on the task that ran `Shell::begin` (`shellPumpAllowed`). A call from
 any other task returns at once, so a worker that reaches a pumping wait
-never runs a line. None reaches one today: the modem hard reset, the
-pumping wait a socket failure can start, is queued for the loop task.
+never runs a line. None reaches one today: every socket-failure recovery
+step, the pumping waits a socket failure can start, is queued for the loop
+task.
+
+A typed line can rewrite the config (`config.set`, `config.reload`) and
+free every string read from it. A function that pumps copies a config
+string it still uses after the pump and never keeps the pointer across it
+(`cellApnCopy` in `radioConfigure` and `activateBearer`). An APN past the
+3GPP cap of 100 octets is refused, not clipped: `cellular.apn_refused` and
+the default `OSC`. Socket-failure
+recovery never runs inside a socket call: its waits pump, and the caller
+of the socket call may hold config pointers. It is always queued for the
+loop's next probe. A queued step skips the probe period (`cellProbeDue`): a
+probe that found the bus busy retries 5 s later with a 1 s guard wait, so
+neither the step nor the loop waits a minute.
 
 How enforced: every loop in core / cellular modules that can hold the
 task for more than ~1 s adds the pump call, whatever its per-iteration
@@ -1807,7 +1826,8 @@ Dated 2026-12-05
 Source: `lib/thesada-core/src/Shell.cpp::pumpConsole` and call sites
 in `Watchdog.cpp` (every `waitStep`), `OTAUpdate.cpp`, `Cellular.cpp`
 (`waitChunked`, `httpsGet`), `main.cpp`. Helpers in `cell_at_policy.h`
-(`cellWaitFinal`) and `http_fetch_policy.h` (`httpLoopService`).
+(`cellWaitFinal`), `http_fetch_policy.h` (`httpLoopService`) and
+`cell_recover_policy.h` (`cellProbeDue`).
 
 ### The SD log pick is one root listing, never a 999-name probe
 
@@ -2053,7 +2073,7 @@ a hold longer than the 30 s task watchdog. Every wait is fed:
 | Rule | Why |
 |---|---|
 | The constructor and `pause()` take the mutex in slices of 1 s at most (`waitSliceMs`) and feed the watchdog between them when the calling task is watched (`esp_task_wdt_status`). A zero timeout is still one try | the probe's 30 s default wait sat in one unfed take while `net.http` held the bus through a 40 s bearer recycle, and the TWDT panics at 30 s |
-| Socket-failure recovery runs on the task that drives activation and the probe (`cellRecoverHere`). A streak on another task counts and queues its step (`cellular.socket_recover_queued`), and the next `Cellular::loop` probe runs it under its guard. A hard reset or a fresh bearer clears the queue | the bearer recycle (up to 40 s) and the hard reset (a 120 s guard, up to 60 s for AT) held the bus from `net.http` and changed `_started` under the loop's state machine |
+| Socket-failure recovery runs only from the `Cellular::loop` probe. A streak on any task counts and queues its step (`cellular.socket_recover_queued`), and the next probe runs it under its guard. A hard reset or a fresh bearer clears the queue | the bearer recycle (up to 40 s) and the hard reset (a 120 s guard, up to 60 s for AT) held the bus from `net.http` and changed `_started` under the loop's state machine, and a recycle run inline inside a socket call pumped the console under a caller holding config pointers |
 | A console line pumped from a wait that holds the bus (`pumpConsoleHeld`: SIM, RF settle, hard reset, GNSS, `+CNTP:`) gets no guard (`cellAtNestedRefused`, log `cellular.at_refused reason=console_in_exchange`). The holder re-takes a recursive mutex freely, and the refusal comes before any streak count | a `cell.at` or `net.ntp` typed during the `+CNTP:` wait ran on the bus in the middle of the exchange and could eat the URC the wait was reading |
 | `cellAT` and the `+CDNSGIP:` and `+CNTP:` waits read whole lines (`CellLine`, an overlong line dropped whole) and hand every `+CASTATE:` close and `+CADATAIND:` to its socket (`cellSocketUrc`) | those readers dropped socket URCs, so a close was seen only on the next socket read |
 | The open and send failure streaks are kept per socket slot (`CellFailStreaks`). A success clears only its own slot, and the power cycle one slot earns clears every slot | one shared open streak let an HTTPS success on slot 1 wipe the count of an MQTT slot 0 that kept failing, so it never reached the recycle |
@@ -2061,8 +2081,8 @@ a hold longer than the 30 s task watchdog. Every wait is fed:
 | `waitChunked` reads whole lines off the bus itself (`CellLine`, `cellFinalCode`): OK is 1, ERROR or a `+CME` / `+CMS` error is 2, socket URCs go to their socket | it called TinyGSM `waitResponse` in 1.5 s slices, and each timed-out slice dropped its partial line, so an OK split across two slices was lost and `+CNACT` waited out its full 30 s |
 
 How enforced: `test/test_boot_wait_policy` (slices walk any budget, fed),
-`test/test_cell_recover` (step per streak, reset over recycle, driver
-task, one slot's success keeps the other slot's streak, a retried send
+`test/test_cell_recover` (step per streak, reset over recycle, one
+slot's success keeps the other slot's streak, a retried send
 counts once) and
 `test/test_cell_at` (nested console refused, recursion and other tasks
 not, line reader, socket URCs, `+CNTP:` and `+CDNSGIP:` parse, final codes
@@ -2073,7 +2093,7 @@ across a split line) under the
 The held-pump count (`s_heldPumps`) is a `std::atomic`: `ATGuard` reads it
 before it takes the mutex, from any task.
 
-Dated 2026-11-29
+Dated 2026-12-05
 
 Source: `lib/thesada-mod-cellular/src/Cellular.cpp` (`atTake`, `ATGuard`,
 `pumpConsoleHeld`, `noteSocketUrc`, `waitUrcLine`, `waitChunked`, `socketRecover`,
@@ -3023,10 +3043,20 @@ hand-rolling escape tables. Error text goes through `esc()` too, since it
 can carry input back.
 
 `scripts/check-dashboard-html.sh` (in `make lint`, self-tested by
-`tests/test_dashboard_html.sh`) passes an `innerHTML` assignment (`=` or
-`+=`) only when it is string literals alone, or a reviewed statement on its
-list whose dynamic parts go through `esc()`. It reads direct assignments
-only: the `html +=` row builders and other sinks stay with review.
+`tests/test_dashboard_html.sh`) passes an `innerHTML` assignment only when
+it is string literals alone, or a reviewed statement on its list whose
+dynamic parts go through `esc()`. It scans the `<script>` blocks and the
+inline `on*=` handlers, quoted or not, aware of strings, comments and regex
+literals. A template `${...}` is checked as code. Each assignment (`=`,
+`+=`, `||=`, `&&=`, `??=`) runs to its own `;`, the bracket that closes
+around it, or the end of its block, and a reviewed statement matches
+exactly. Handler values are entity-decoded first, comments may sit before
+the operator, and a backslash escape outside a string fails. Any `innerHTML`
+text the scan did not read as code fails too, so a misread string, regex or
+handler cannot hide one. It reads direct assignments only: destructuring,
+keys built at runtime, `javascript:` URLs, `outerHTML`,
+`insertAdjacentHTML`, `document.write`, the `html +=` row builders, what
+feeds an allowlisted statement, and the `esc()` definition stay with review.
 
 `GET /api/files` escapes each file name into its JSON string
 (`jsonAppendEscaped`: quote, backslash and control bytes), so a name with

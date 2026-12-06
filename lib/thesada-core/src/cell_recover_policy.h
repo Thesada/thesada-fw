@@ -1,6 +1,6 @@
 // thesada-fw - cell_recover_policy.h
-// Modem socket-failure recovery: the step a failure streak earns, and the
-// task that runs it. Pure, host-testable.
+// Modem socket-failure recovery: the step a failure streak earns.
+// Pure, host-testable.
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include <stdint.h>
@@ -24,10 +24,13 @@ inline uint8_t cellRecoverPick(uint8_t queued) {
   return (queued & CELL_RECOVER_RECYCLE) ? CELL_RECOVER_RECYCLE : CELL_RECOVER_NONE;
 }
 
-// The task that drives activation and the health probe runs recovery.
-// in: calling task, driver (nullptr before activation). out: run it here.
-inline bool cellRecoverHere(const void* task, const void* driver) {
-  return driver == nullptr || task == driver;
+// Retry gap for a queued step whose probe found the AT bus busy.
+static const uint32_t CELL_QUEUED_RETRY_MS = 5000;
+
+// in: last probe ms (0 = none yet), now, probe period, whether a step is queued.
+// out: true when the loop probes now. A queued step waits CELL_QUEUED_RETRY_MS.
+inline bool cellProbeDue(uint32_t lastMs, uint32_t nowMs, uint32_t periodMs, bool queued) {
+  return lastMs == 0 || nowMs - lastMs >= (queued ? CELL_QUEUED_RETRY_MS : periodMs);
 }
 
 // Failure streaks kept per modem socket slot, so a success on one slot does

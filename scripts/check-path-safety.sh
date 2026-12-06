@@ -94,13 +94,9 @@ EOF
 
 # The card is reached only through Shell::resolveFS, which knows its bus.
 # Only the SD module names the SD_MMC or SD objects.
-sdhits="$(find lib src examples -type f \
+if ! find lib src examples -type f \
   \( -name '*.cpp' -o -name '*.h' -o -name '*.ino' \) -not -path 'lib/thesada-mod-sd/*' \
-  -exec awk '{ l = $0; sub(/\/\/.*$/, "", l)
-    if (l ~ /(^|[^A-Za-z0-9_])(SD_MMC([^A-Za-z0-9_]|$)|SD\.[A-Za-z])/) print FILENAME ":" FNR ":" $0 }' {} + |
-  sort || true)"
-if [ -n "$sdhits" ]; then
-  printf '%s\n' "$sdhits" | sed 's/^/FAIL  /' >&2
+  -exec python3 -I scripts/check-sd-access.py {} +; then
   echo "check-path-safety: SD card object named outside lib/thesada-mod-sd, use Shell::resolveFS(\"/sd/...\")" >&2
   exit 1
 fi

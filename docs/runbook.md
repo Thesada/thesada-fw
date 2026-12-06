@@ -33,11 +33,12 @@ What the user sees: the device drops mTLS and the app has pushed it into **passw
    | set | `secret.set mqtt.password <old>`, then `restart` |
    | empty | `config.del mqtt.password`, then `secret.clear mqtt.password`, then `restart`. An empty `secret.set` clears only NVS, and the read then falls back to the `/config.json` password |
 
-   With `shell.mode` `mqtt-only` or `off`, serial and the web terminal refuse commands, and MQTT is the session that fails. If you have authenticated web access, read `GET /api/config`, set `shell.mode` to `full`, and send the whole config back with `POST /api/config` (masked secrets stay as stored). The device restarts. Then do the password step. With no web access either, no shell path is left.
+   With `shell.mode` `mqtt-only` or `off`, serial and the web terminal refuse commands, and MQTT is the session that fails. If you have authenticated web access, read `GET /api/config`, note the current `shell.mode`, set it to `full`, and send the whole config back with `POST /api/config` (masked secrets stay as stored). The device restarts. Then do the password step. Keep `full` until the last step below that needs the shell is done. With no web access either, no shell path is left.
 3. Inspect on-device: `fs.cat /config.json` (or the mounted path); `fs.ls /` to see what is present.
    An older file is migrated at boot (`config.schema_migrated` in the log). The file before that migration is `/config.json.bak`. `config.schema_migrate_failed`, `config.schema_newer` or `config.schema_invalid` means the device runs the file as it was and the app got a `config_schema` alert.
 4. If only non-critical keys are bad: fix with `config.set <key> <value>` and commit. *(Confirm the exact config command names on the running build.)*
 5. If the file is unrecoverable: reformat LittleFS (`fs.format --yes` - LittleFS) and re-provision from the app pairing flow. Secrets in NVS (via `secret.set`) survive an FS reformat; a full NVS erase does not.
+6. If step 2 changed `shell.mode` to `full`, set it back to the value you noted there, the same way, after every inspection, repair and reformat step above is done. Serial and the web terminal then refuse commands again.
 
 ## mTLS provisioning failed mid-flow
 

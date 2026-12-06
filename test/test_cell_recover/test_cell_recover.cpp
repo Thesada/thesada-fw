@@ -1,5 +1,5 @@
 // Host-native unit tests for cell_recover_policy.h (modem socket-failure
-// recovery step and the task that runs it).
+// recovery step).
 // SPDX-License-Identifier: GPL-3.0-only
 #include <unity.h>
 #include "cell_recover_policy.h"
@@ -30,19 +30,16 @@ void test_pick_runs_a_reset_over_a_recycle(void) {
                           cellRecoverPick(CELL_RECOVER_RECYCLE | CELL_RECOVER_RESET));
 }
 
-// --- which task ---------------------------------------------------------------------
-
-// #69: the net.http task ran the CNACT recycle and the hard reset while the
-// loop task waited on the AT bus without feeding its watchdog.
-void test_recovery_runs_only_on_the_driver_task(void) {
-  int loopTask = 0, fetchTask = 0;
-  TEST_ASSERT_TRUE(cellRecoverHere(&loopTask, &loopTask));
-  TEST_ASSERT_FALSE(cellRecoverHere(&fetchTask, &loopTask));
-}
-
-void test_recovery_runs_inline_before_the_driver_is_known(void) {
-  int loopTask = 0;
-  TEST_ASSERT_TRUE(cellRecoverHere(&loopTask, nullptr));
+// A queued step retries a few seconds after a busy bus, not a period later.
+void test_probe_due_skips_the_period_for_a_queued_step(void) {
+  TEST_ASSERT_TRUE(cellProbeDue(0, 5, 60000, false));
+  TEST_ASSERT_TRUE(cellProbeDue(0, 5, 60000, true));
+  TEST_ASSERT_FALSE(cellProbeDue(1000, 2000, 60000, false));
+  TEST_ASSERT_FALSE(cellProbeDue(1000, 1000 + CELL_QUEUED_RETRY_MS - 1, 60000, true));
+  TEST_ASSERT_TRUE(cellProbeDue(1000, 1000 + CELL_QUEUED_RETRY_MS, 60000, true));
+  TEST_ASSERT_TRUE(cellProbeDue(1000, 61000, 60000, false));
+  TEST_ASSERT_FALSE(cellProbeDue(0xFFFFFF00u, 0x100u, 60000, false));
+  TEST_ASSERT_TRUE(cellProbeDue(0xFFFFFF00u, 60000u, 60000, false));
 }
 
 // --- per slot ----------------------------------------------------------------------
@@ -145,8 +142,6 @@ int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_streak_earns_recycle_at_three_and_reset_at_six);
   RUN_TEST(test_pick_runs_a_reset_over_a_recycle);
-  RUN_TEST(test_recovery_runs_only_on_the_driver_task);
-  RUN_TEST(test_recovery_runs_inline_before_the_driver_is_known);
   RUN_TEST(test_success_on_one_slot_keeps_the_other_streak);
   RUN_TEST(test_success_clears_its_own_slot);
   RUN_TEST(test_reset_clears_every_slot);
@@ -157,5 +152,6 @@ int main(int, char**) {
   RUN_TEST(test_stall_is_per_slot_and_wrap_safe);
   RUN_TEST(test_stall_out_of_range_slot_is_ignored);
   RUN_TEST(test_retried_send_stays_below_the_recycle);
+  RUN_TEST(test_probe_due_skips_the_period_for_a_queued_step);
   return UNITY_END();
 }

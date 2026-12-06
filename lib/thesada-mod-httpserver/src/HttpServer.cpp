@@ -482,19 +482,24 @@ static bool _fileTargetOrReply(AsyncWebServerRequest* req, const String& path, b
                                FileTarget& t) {
   const AsyncWebParameter* p = req->getParam("source");
   const FileSource src = fileSourceParse(p ? p->value().c_str() : nullptr);
+  if (src == FILE_SOURCE_LITTLEFS) {
+    t.fs = &LittleFS;
+    t.path = path;
+    return true;
+  }
   char shellPath[192];
   if (!fileSourceShellPath(src, path.c_str(), shellPath, sizeof(shellPath))) {
     req->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid path\"}");
     return false;
   }
-  fs::FS* fs = src == FILE_SOURCE_LITTLEFS ? &LittleFS : Shell::resolveFS(shellPath);
+  fs::FS* fs = Shell::resolveFS(shellPath);
   if (!fileSourceServed(src, fs == &LittleFS)) {
     if (listing) req->send(200, "application/json", "{\"error\":\"SD not mounted\"}");
     else req->send(404, "application/json", "{\"ok\":false,\"error\":\"SD not mounted\"}");
     return false;
   }
   t.fs = fs;
-  t.path = src == FILE_SOURCE_LITTLEFS ? shellPath : Shell::stripPrefix(shellPath);
+  t.path = Shell::stripPrefix(shellPath);
   return true;
 }
 
