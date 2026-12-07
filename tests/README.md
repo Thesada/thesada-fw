@@ -25,6 +25,8 @@ pure headers. They build the Lua fork the boards link under
 `[env:native-lua]`, and `make test-native` runs them after the `native`
 suites. `test_lua_budget_hooks` runs a runaway loop through
 `luaBudgetedCall` on a fake clock, in a coroutine and under `pcall`.
+`test_lua_stdlibs` also feeds a dumped chunk to the `lua_text_load.h`
+loaders and checks they refuse it.
 
 Current suites:
 

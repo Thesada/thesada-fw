@@ -2306,7 +2306,21 @@ Source: `lib/thesada-mod-cellular/src/Cellular.cpp::tickActivation`,
 call from C into Lua is protected (`luaBudgetedCall`), so a script error never
 crashes the host firmware.
 
-Source: `lib/thesada-mod-scriptengine/src/ScriptEngine.cpp::createState`.
+Every chunk ScriptEngine loads is source text. `executeFile`, `lua.exec` and
+`lua.load` load through `lua_text_load.h` in mode `"t"`, so precompiled
+bytecode, the classic Lua sandbox escape, is refused with `attempt to load a
+binary chunk`. The fork keeps undump, so the mode is what refuses it.
+
+How enforced: `scripts/check-lua-entry.sh` (`make lint`) fails on any
+`lua_load` or `luaL_load*` call outside `lua_text_load.h`.
+`test/test_lua_stdlibs` checks on the host-built fork that the default mode
+runs a dumped chunk and the text loaders refuse it, from a chunked reader
+and from a string.
+
+Dated 2026-12-06
+
+Source: `lib/thesada-mod-scriptengine/src/ScriptEngine.cpp::createState`,
+`lib/thesada-mod-scriptengine/src/lua_text_load.h`.
 
 ### `string`, `table` and `math` are the library tables
 
@@ -3050,11 +3064,14 @@ inline `on*=` handlers, quoted or not, aware of strings, comments and regex
 literals. A template `${...}` is checked as code. Each assignment (`=`,
 `+=`, `||=`, `&&=`, `??=`) runs to its own `;`, the bracket that closes
 around it, or the end of its block, and a reviewed statement matches
-exactly. Handler values are entity-decoded first, comments may sit before
-the operator, and a backslash escape outside a string fails. Any `innerHTML`
-text the scan did not read as code fails too, so a misread string, regex or
-handler cannot hide one. It reads direct assignments only: destructuring,
-keys built at runtime, `javascript:` URLs, `outerHTML`,
+exactly. Tags come from Python's `html.parser`, so markup inside an HTML
+comment, an attribute value or a textarea is not a tag. Handler values are
+entity-decoded first, comments may sit before the operator, and a
+backslash escape outside a string fails. Every `innerHTML` in the file,
+entities and JS escapes decoded, must be one the scan read as code, line
+by line, so a misread comment, string, regex or handler cannot hide one.
+It reads direct assignments only: destructuring, object keys, keys built
+at runtime, `<svg><script>`, `data:` URLs, `srcdoc`, `javascript:` URLs, `outerHTML`,
 `insertAdjacentHTML`, `document.write`, the `html +=` row builders, what
 feeds an allowlisted statement, and the `esc()` definition stay with review.
 
@@ -3064,7 +3081,7 @@ feeds an allowlisted statement, and the `esc()` definition stay with review.
 dashboard then escapes it again for HTML. Host-tested in
 `test/test_json_payload` (names parse back).
 
-Dated 2026-12-05
+Dated 2026-12-06
 
 Source: `lib/thesada-mod-httpserver/src/dashboard.html.h` `esc` helper,
 `lib/thesada-mod-httpserver/src/HttpServer.cpp` (`/api/files`),

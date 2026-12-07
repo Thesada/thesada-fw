@@ -67,6 +67,58 @@ printf '%s\n' "<a title=\"onx=\" onclick=\"el.inner&#72;TML=location.hash\">x</a
 expect "on= inside another attribute value" 1 "$tmp/attr-value.h" "unreviewed innerHTML"
 printf '%s\n' "<script>el.innerHTML = 'a';</script>" "<p>el.inner&#72;TML</p>" >"$tmp/encoded-text.h"
 expect "encoded name outside a block" 1 "$tmp/encoded-text.h" "outside scanned code"
+printf '%s\n' "<button onclick=\"el.innerHTML='<span onclick=\\u0061()>x</span>'\">x</button>" >"$tmp/tag-in-value.h"
+expect "tag inside an attribute value" 0 "$tmp/tag-in-value.h"
+printf '%s\n' "<script>el.innerHTML = 'a';</script>" "<!-- <div title=\" --><button onclick=\"el.\\u0069nnerHTML=location.hash\">x</button>" >"$tmp/html-comment.h"
+expect "tag in an HTML comment" 1 "$tmp/html-comment.h" "escape outside a string"
+printf '%s\n' "<!-- <div title=\" --><button onclick=\"el.innerHTML='ok'\">x</button>" >"$tmp/html-comment-lit.h"
+expect "literal handler after an HTML comment" 0 "$tmp/html-comment-lit.h"
+printf '%s\n' "<script>el.innerHTML = 'a';</script>" "<p>el.\\u0069nnerHTML</p>" >"$tmp/escaped-text.h"
+expect "JS escape in a name outside a block" 1 "$tmp/escaped-text.h" "outside scanned code"
+# in: name, expected exit, optional text the gate must print. The case is read from stdin, kept literal.
+page_case() {
+  cat >"$tmp/case.h"
+  expect "$1" "$2" "$tmp/case.h" "${3:-}"
+}
+page_case "comment opener in an attribute value" 1 <<'EOF'
+<script>el.innerHTML = 'a';</script>
+<a title="<!--">a</a><b title='--> <i onx=' onclick="el.innerHTML=location.hash" z='x'>x</b>
+EOF
+page_case "comment closed by --!>" 1 <<'EOF'
+<script>el.innerHTML = 'a';</script>
+<!-- --!> <b title='--> <i onx=' onclick="el.innerHTML=location.hash" z='x'>x</b>
+EOF
+page_case "tag inside a textarea" 1 <<'EOF'
+<script>el.innerHTML = 'a';</script>
+<textarea><i onx="/*</textarea><button onclick='el.innerHTML=location.hash'>x</button><b z='*/"'>y</b>
+EOF
+page_case "script tag inside a comment" 1 <<'EOF'
+<script>el.innerHTML = 'a';</script>
+<!-- <script>' -->
+<script>el.innerHTML = location.hash; //'</script>
+EOF
+page_case "with block" 1 <<'EOF'
+<script>el.innerHTML = 'a'; with (el) { innerHTML = name; }</script>
+EOF
+page_case "literal handler on a later line of its tag" 0 <<'EOF'
+<script>el.innerHTML = 'a';</script>
+<button
+  onclick="document.getElementById('m').innerHTML = ''">clear</button>
+EOF
+page_case "line of a handler on a later line" 1 "case.h:4: el.innerHTML" <<'EOF'
+<script>el.innerHTML = 'a';</script>
+<button
+  id="b"
+  onclick="el.innerHTML = location.hash">x</button>
+EOF
+page_case "entity newline ends a line comment" 1 <<'EOF'
+<script>el.innerHTML = 'a';</script>
+<button onclick="a=1; //&#10;el.innerHTML = location.hash">x</button>
+EOF
+page_case "comment opener in a script string" 0 <<'EOF'
+<script>var s='<!--'; el.innerHTML = 'a';</script>
+<button onclick="el.innerHTML='ok'">b</button>
+EOF
 printf '%s\n' "<script>" "const r = a / b / c; el.innerHTML = '<b>' + 'x';" "</script>" >"$tmp/div.h"
 expect "division is not a regex" 0 "$tmp/div.h"
 printf '%s\n' "<script>" "x = \`\${(el.innerHTML = 'a')}\`;" "</script>" >"$tmp/sub-lit.h"
