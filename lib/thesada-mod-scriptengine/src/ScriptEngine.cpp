@@ -48,6 +48,7 @@
 
 #include "lua_stdlibs.h"
 #include "lua_budget_hooks.h"
+#include "lua_text_load.h"
 
 static const char* TAG = "Lua";
 
@@ -525,7 +526,7 @@ bool ScriptEngine::executeFile(const char* path) {
   // GC existing state before parser peak.
   lua_gc(gL, LUA_GCCOLLECT, 0);
 
-  int result = lua_load(gL, reader, &ctx, path, nullptr);
+  int result = luaLoadTextReader(gL, reader, &ctx, path);
   f.close();
   if (result == LUA_OK) result = luaBudgetedCall(gL, 0, 0);
   if (result != LUA_OK) {
@@ -580,7 +581,7 @@ void ScriptEngine::begin() {
         if (argc < 2) { out("Usage: lua.exec <code>"); return; }
         extern lua_State* gL;
         if (!gL) { out("Lua state not initialized"); return; }
-        int result = luaL_loadstring(gL, argv[1]);  // restFrom 1: code as typed
+        int result = luaLoadTextString(gL, argv[1]);  // restFrom 1: code as typed
         if (result == LUA_OK) result = luaBudgetedCall(gL, 0, LUA_MULTRET);
         if (result != LUA_OK) {
           const char* err = lua_tostring(gL, -1);
@@ -620,7 +621,7 @@ void ScriptEngine::begin() {
         if (!f) { out("Failed to open file"); return; }
         String script = f.readString();
         f.close();
-        int result = luaL_loadstring(gL, script.c_str());
+        int result = luaLoadTextString(gL, script.c_str());
         if (result == LUA_OK) result = luaBudgetedCall(gL, 0, 0);
         if (result != LUA_OK) {
           const char* err = lua_tostring(gL, -1);

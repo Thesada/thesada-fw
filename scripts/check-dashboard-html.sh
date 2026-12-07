@@ -12,7 +12,7 @@ DASH="${1:-lib/thesada-mod-httpserver/src/dashboard.html.h}"
 # Quote-aware: each assignment runs to its own ";" at depth 0 or to end of file,
 # and a reviewed statement must match an entry exactly, whitespace collapsed.
 exec python3 -I - "$DASH" <<'PY'
-import html, re, sys
+import html, html.parser, re, sys
 
 ALLOWED = [
     # mqtt.connected picks a literal, last_publish is the device's own clock string
@@ -26,35 +26,57 @@ ALLOWED = [
 ]
 
 path = sys.argv[1]
-text_all = open(path, encoding="utf-8").read()
-scripts = [(m.start(1), m.group(1)) for m in re.finditer(r"<script[^>]*>(.*?)</script>", text_all, re.S | re.I)]
-inside = lambda pos: any(b <= pos < b + len(t) for b, t in scripts)
-TAG = re.compile(r"<[A-Za-z][^\s/>]*")
+try:
+    text_all = open(path, encoding="utf-8").read()
+except UnicodeDecodeError as e:
+    sys.exit(f"check-dashboard-html: {path} is not UTF-8 ({e.reason} at byte {e.start})")
+line_start = [0] + [m.end() for m in re.finditer("\n", text_all)]
+
+
 ATTR = re.compile(r"""[\s/]*([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?""")
 
 
-def tag_handlers():
-    # out: (start, entity-decoded value, raw length) of every on* attribute, tag by tag.
-    out, done = [], 0
-    for t in TAG.finditer(text_all):
-        if t.start() < done or inside(t.start()):
-            continue
-        pos = t.end()
-        while pos < len(text_all) and text_all[pos] != ">":
-            a = ATTR.match(text_all, pos)
-            if not a or a.end() == pos:
-                pos += 1
-                continue
+def decode(raw):
+    # out: raw with entities decoded. A decoded newline becomes U+2028, still a JS line break, so lines stay put.
+    return "\n".join(html.unescape(p).replace("\r", "\u2028").replace("\n", "\u2028") for p in raw.split("\n"))
+
+
+class Blocks(html.parser.HTMLParser):
+    # out: (start in the file, code) of every script body and every on* attribute value.
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out, self.script, self.body = [], False, None
+
+    def at(self):
+        line, col = self.getpos()
+        return line_start[line - 1] + col
+
+    def handle_starttag(self, tag, attrs):
+        raw, at = self.get_starttag_text(), self.at()
+        for a in ATTR.finditer(raw, len(tag) + 1):
             v = next((g for g in (2, 3, 4) if a.group(g) is not None), 0)
             if v and a.group(1).lower().startswith("on"):
-                out.append((a.start(v), html.unescape(a.group(v)), len(a.group(v))))
-            pos = a.end()
-        done = pos
-    return out
+                self.out.append((at + a.start(v), decode(a.group(v))))
+        self.script, self.body = tag == "script", None
+
+    def handle_endtag(self, tag):
+        self.script = False
+
+    def handle_data(self, data):
+        # The parser may hand one script body over in parts. They are joined back into one block.
+        if not self.script:
+            return
+        if self.body is None:
+            self.body = len(self.out)
+            self.out.append((self.at(), ""))
+        base, src = self.out[self.body]
+        self.out[self.body] = (base, src + data)
 
 
-handlers = tag_handlers()
-blocks = [(b, t, len(t)) for b, t in scripts] + handlers
+parser = Blocks()
+parser.feed(text_all)
+parser.close()
+blocks = parser.out
 JS_SPACE = "\ufeff\u00a0\u2028\u2029"
 REGEX_BEFORE = set("(,=:[!&|?{};+-*%<>~^")
 REGEX_WORDS = ("return", "typeof", "case", "else", "await", "do", "in", "of", "void", "delete", "throw", "yield", "instanceof")
@@ -106,8 +128,8 @@ def skip_regex(s, i):
 def skip_comment(s, i):
     # out: index past a comment or regex literal that starts at i, or -1 if none does.
     if s.startswith("//", i):
-        j = s.find("\n", i)
-        return len(s) if j < 0 else j
+        j = re.compile(r"[\n\r\u2028\u2029]").search(s, i)
+        return j.start() if j else len(s)
     if s.startswith("/*", i):
         j = s.find("*/", i + 2)
         return len(s) if j < 0 else j + 2
@@ -234,24 +256,30 @@ def check(n, base, src, i, hi):
         i = end
 
 
-for n, (base, src, _) in enumerate(blocks or [(0, text_all, len(text_all))]):
+code = blocks or [(0, text_all)]
+for n, (base, src) in enumerate(code):
     check(n, base, src, 0, len(src))
 
-# Text the scanner took for a string, comment or regex, or never scanned, hides no innerHTML.
-spans = sorted((b, b + raw) for b, _, raw in blocks)
-lines = []
-if blocks:
-    # Outside the blocks, entities are decoded first, so an encoded name is found too.
-    edges = [0] + [x for s in spans for x in s] + [len(text_all)]
-    for lo, hi in zip(edges[::2], edges[1::2]):
-        lines += [text_all.count("\n", 0, lo) + html.unescape(text_all[lo:hi]).count("\n", 0, k.start()) + 1
-                  for k in re.finditer(NAME, html.unescape(text_all[lo:hi]))]
-for n, (base, src, _) in enumerate(blocks or [(0, text_all, len(text_all))]):
-    lines += [text_all.count("\n", 0, base) + src.count("\n", 0, k.start()) + 1
-              for k in re.finditer(NAME, src) if (n, k.start()) not in seen]
-for line in lines:
-    print(f"check-dashboard-html: innerHTML outside scanned code at {path}:{line}", file=sys.stderr)
-    bad += 1
+
+def js_unescape(s):
+    # out: s with \uXXXX, \u{X..} and \xXX decoded, a decoded newline kept as written.
+    def ch(m):
+        v = int(next(g for g in m.groups() if g), 16)
+        return m.group(0) if v > 0x10FFFF or v == 10 else chr(v)
+    return re.sub(r"\\u\{([0-9A-Fa-f]+)\}|\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})", ch, s)
+
+
+# Every innerHTML in the file, entities and JS escapes decoded, is one the scanner read as code.
+# Per line: a name inside a comment, a string, a non-script tag or text the parser misread is left over.
+checked = {}
+for n, i in seen:
+    base, src = code[n]
+    line = text_all.count("\n", 0, base) + src.count("\n", 0, i) + 1
+    checked[line] = checked.get(line, 0) + 1
+for k, row in enumerate(text_all.split("\n"), 1):
+    if js_unescape(html.unescape(row)).count(NAME) > checked.get(k, 0):
+        print(f"check-dashboard-html: innerHTML outside scanned code at {path}:{k}", file=sys.stderr)
+        bad += 1
 
 if found == 0:
     print(f"check-dashboard-html: no innerHTML assignment found in {path}", file=sys.stderr)
