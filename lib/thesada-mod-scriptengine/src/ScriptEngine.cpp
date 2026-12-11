@@ -39,8 +39,10 @@
 #include <Watchdog.h>
 #include <boot_wait_policy.h>
 #include <lua_timer_policy.h>
+#include <lua_mem_policy.h>
 
 #include <esp_timer.h>
+#include <esp_heap_caps.h>
 
 #include <LittleFS.h>
 #include <WiFi.h>
@@ -48,6 +50,7 @@
 
 #include "lua_stdlibs.h"
 #include "lua_budget_hooks.h"
+#include "lua_text_load.h"
 
 static const char* TAG = "Lua";
 
@@ -415,16 +418,48 @@ static const luaL_Reg jsonLib[] = {
 // State management
 // ---------------------------------------------------------------------------
 
+// PSRAM first, internal when it is full, under LUA_MEM_CAP. On failure the old block stays.
+static LuaMem s_luaMem = {0, 0, 0};
+static void* luaPsramAlloc(void* ud, void* ptr, size_t osize, size_t nsize) {
+  LuaMem& m = *static_cast<LuaMem*>(ud);
+  const size_t oldSize = luaMemOld(ptr, osize);
+  if (nsize == 0) {
+    free(ptr);
+    luaMemBook(m, oldSize, 0);
+    return nullptr;
+  }
+  if (!luaMemFits(m, oldSize, nsize, LUA_MEM_CAP)) {
+    // First refusal per state logs at once, the total comes when the state closes.
+    if (m.capHits++ == 0) Log::kvfw(TAG, "script.mem_cap used=%u want=%u", (unsigned)m.used, (unsigned)nsize);
+    return nullptr;
+  }
+  void* p = heap_caps_realloc(ptr, nsize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!p) p = realloc(ptr, nsize);
+  // Lua needs a shrink to succeed: keep the old block.
+  if (!p) return (ptr && nsize <= osize) ? ptr : nullptr;
+  luaMemBook(m, oldSize, nsize);
+  return p;
+}
+
+// Unprotected error outside any pcall: log it, then Lua aborts.
+static int luaPanic(lua_State* L) {
+  const char* msg = lua_tostring(L, -1);
+  Log::kvf(TAG, "script.panic msg=\"%s\" mem_used=%u", msg ? msg : "?", (unsigned)s_luaMem.used);
+  return 0;
+}
+
 // Create a fresh Lua state and register all native bindings
 void ScriptEngine::createState() {
   // Clear pending timers from previous state.
   for (int i = 0; i < MAX_TIMERS; i++) _timers[i].callbackRef = LUA_NOREF;
 
-  gL = luaL_newstate();
+  s_luaMem = {0, 0, 0};
+  gL = lua_newstate(luaPsramAlloc, &s_luaMem);
   if (!gL) {
     Log::error(TAG, "script.state_create_failed reason=oom");
     return;
   }
+  lua_atpanic(gL, luaPanic);
   // Before any coroutine exists, so every thread inherits it.
   luaBudgetInstall(gL, &_budget);
 
@@ -452,6 +487,10 @@ void ScriptEngine::createState() {
 // Close and free the current Lua state
 void ScriptEngine::destroyState() {
   if (gL) {
+    if (s_luaMem.capHits || s_luaMem.drift) {
+      Log::kvfw(TAG, "script.mem_cap hits=%lu drift=%lu cap=%u", (unsigned long)s_luaMem.capHits,
+                (unsigned long)s_luaMem.drift, LUA_MEM_CAP);
+    }
     lua_close(gL);
     gL = nullptr;
     Log::info(TAG, "script.state_destroyed");
@@ -525,7 +564,7 @@ bool ScriptEngine::executeFile(const char* path) {
   // GC existing state before parser peak.
   lua_gc(gL, LUA_GCCOLLECT, 0);
 
-  int result = lua_load(gL, reader, &ctx, path, nullptr);
+  int result = luaLoadTextReader(gL, reader, &ctx, path);
   f.close();
   if (result == LUA_OK) result = luaBudgetedCall(gL, 0, 0);
   if (result != LUA_OK) {
@@ -580,7 +619,7 @@ void ScriptEngine::begin() {
         if (argc < 2) { out("Usage: lua.exec <code>"); return; }
         extern lua_State* gL;
         if (!gL) { out("Lua state not initialized"); return; }
-        int result = luaL_loadstring(gL, argv[1]);  // restFrom 1: code as typed
+        int result = luaLoadTextString(gL, argv[1]);  // restFrom 1: code as typed
         if (result == LUA_OK) result = luaBudgetedCall(gL, 0, LUA_MULTRET);
         if (result != LUA_OK) {
           const char* err = lua_tostring(gL, -1);
@@ -599,7 +638,7 @@ void ScriptEngine::begin() {
         }
       }, 1);
 
-  Shell::registerCommand("lua.load", "Execute a Lua file from LittleFS",
+  Shell::registerCommand("lua.load", "Execute a Lua file (/sd/... reads the SD card)",
       [](int argc, char** argv, const ShellOutput& out) {
         if (argc < 2) { out("Usage: lua.load <path>"); return; }
         // argv reaches here from serial, WS, HTTP and the MQTT CLI alike, so
@@ -607,17 +646,20 @@ void ScriptEngine::begin() {
         if (!Shell::pathSafe(argv[1])) { out("Invalid path"); return; }
         extern lua_State* gL;
         if (!gL) { out("Lua state not initialized"); return; }
-        if (!LittleFS.exists(argv[1])) {
+        // Routed like fs.*, after pathSafe: /sd/x.lua reads the card.
+        fs::FS* fs = Shell::resolveFS(argv[1]);
+        const char* fsPath = Shell::stripPrefix(argv[1]);
+        if (!fs->exists(fsPath)) {
           char msg[64];
           snprintf(msg, sizeof(msg), "%s not found", argv[1]);
           out(msg);
           return;
         }
-        File f = LittleFS.open(argv[1], "r");
+        File f = fs->open(fsPath, "r");
         if (!f) { out("Failed to open file"); return; }
         String script = f.readString();
         f.close();
-        int result = luaL_loadstring(gL, script.c_str());
+        int result = luaLoadTextString(gL, script.c_str());
         if (result == LUA_OK) result = luaBudgetedCall(gL, 0, 0);
         if (result != LUA_OK) {
           const char* err = lua_tostring(gL, -1);

@@ -66,6 +66,7 @@ uint8_t               CellularModule::_ntpIdx          = 0;
 // In:  none
 // Out: STANDBY state, Net::CellularProvider installed.
 void CellularModule::begin() {
+  Cellular::makeSockets();
   Shell::registerCommand("cell.at",
     "Send raw AT command (cell.at <cmd>; e.g. cell.at +CSQ, cell.at +COPS=?)",
     [](int argc, char** argv, const ShellOutput& out) {

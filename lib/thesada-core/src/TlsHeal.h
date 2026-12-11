@@ -1,0 +1,25 @@
+// thesada-fw - TlsHeal.h
+// Turns tls.psram off when TLS keeps failing with allocator-class errors.
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+#include <stdint.h>
+#include "tls_alloc_policy.h"
+
+class TlsClient;
+
+class TlsHeal {
+public:
+  // in: the allocator main chose at boot. Loads the counted failures from NVS.
+  static void begin(TlsAlloc mode);
+  static TlsAlloc mode() { return _mode; }
+  // After each TLS open. Counts or clears. Restarts, or moves mbedTLS to internal heap at runtime.
+  static void note(const TlsClient& c);
+
+private:
+  static void save();
+  static void psramOff(const char* why);
+  static TlsAlloc     _mode;
+  static TlsHealState _state;
+  static bool         _countedThisBoot;
+  static bool         _acted;
+};

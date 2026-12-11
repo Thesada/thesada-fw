@@ -25,6 +25,10 @@
 #include <SleepManager.h>
 #include <HeartbeatLED.h>
 #include <boot_wait_policy.h>
+#include <tls_alloc_policy.h>
+#include <TlsHeal.h>
+#include <AllocStats.h>
+#include <mbedtls/platform.h>
 #ifdef ENABLE_CELLULAR
 #include <Cellular.h>
 #endif
@@ -129,7 +133,30 @@ void setup() {
   // mount/IO failures are reported by our own module code.
   esp_log_level_set("vfs_api", ESP_LOG_NONE);
 
+  AllocStats::begin();
   Config::load();
+
+  // Before any TLS: mbedTLS record buffers (2 x 16.7 KB per session) go to PSRAM
+  // through plain calloc, which keeps blocks up to 4 KB internal. Next boot applies a change.
+  {
+    const char*    why  = nullptr;
+    JsonVariantConst want = Config::get()["tls"]["psram"];
+    bool           bad  = false;
+    const bool     on   = tlsPsramWant(!want.isNull(), want.is<bool>(), want | true, &bad);
+    if (bad) Log::warn("Boot", "tls.psram_bad_value use=true");
+    const TlsAlloc mode = tlsAllocMode(on, psramFound(), &why);
+#ifdef THESADA_FAULT_TLS_ALLOC
+    // Bench fault build only: every PSRAM-sized mbedTLS block fails, so the heal must trip.
+    if (mode == TLS_ALLOC_PSRAM) {
+      mbedtls_platform_set_calloc_free(
+          [](size_t n, size_t sz) -> void* { return n * sz > 4096 ? nullptr : calloc(n, sz); }, free);
+    }
+#else
+    if (mode == TLS_ALLOC_PSRAM) mbedtls_platform_set_calloc_free(calloc, free);
+#endif
+    TlsHeal::begin(mode);
+    Log::kvf("Boot", "tls.alloc mode=%s reason=%s", mode == TLS_ALLOC_PSRAM ? "psram" : "internal", why);
+  }
 
   // Before any transport: a factory-fresh unit must have an identity to
   // announce itself with, and it must survive a firmware reflash.

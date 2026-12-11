@@ -8,11 +8,14 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
 import contextlib
+import hashlib
 import io
 import json
 import os
 import re
 import runpy
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -34,6 +37,11 @@ class FakeEnv:
 
     def subst(self, s):
         return self.project if s == "$PROJECT_DIR" else s
+
+    def __getitem__(self, key):
+        if key != "PIOENV":
+            raise KeyError(key)
+        return "esp32-owb-debug"
 
     def AddPostAction(self, target, fn):
         self.actions.append((target, fn))
@@ -108,8 +116,45 @@ class ManifestUnchangedTest(unittest.TestCase):
                 env.actions[0][1](None, None, env)
             with open(os.path.join(project, "build", "firmware.json")) as f:
                 manifest = json.load(f)
-        self.assertEqual(set(manifest), {"version", "url", "sha256", "size"})
+        self.assertEqual(set(manifest), {"version", "url", "sha256", "size", "target"})
         self.assertEqual(manifest["size"], 16)
+        self.assertEqual(manifest["target"], "esp32-owb-debug")
+
+    def test_cli_writes_manifest_for_the_given_bin(self):
+        with tempfile.TemporaryDirectory() as d:
+            bin_path = os.path.join(d, "fw.bin")
+            out = os.path.join(d, "fw.json")
+            with open(bin_path, "wb") as f:
+                f.write(b"\x01" * 32)
+            subprocess.run([sys.executable, SCRIPT, bin_path, out, "esp32-owb"], check=True,
+                           stdout=subprocess.DEVNULL)
+            with open(out) as f:
+                manifest = json.load(f)
+        self.assertEqual(set(manifest), {"version", "url", "sha256", "size", "target"})
+        self.assertEqual(manifest["target"], "esp32-owb")
+        self.assertEqual(manifest["size"], 32)
+        self.assertEqual(manifest["sha256"], hashlib.sha256(b"\x01" * 32).hexdigest())
+
+    def test_cli_fails_on_missing_bin(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run([sys.executable, SCRIPT, os.path.join(d, "none.bin"),
+                                os.path.join(d, "fw.json"), "esp32-owb"], capture_output=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(d, "fw.json")))
+
+    # The device refuses a signed manifest for another env, so a manifest
+    # without its target, or with one the encoder refuses, is never written.
+    def test_cli_refuses_missing_or_bad_target(self):
+        with tempfile.TemporaryDirectory() as d:
+            bin_path = os.path.join(d, "fw.bin")
+            out = os.path.join(d, "fw.json")
+            with open(bin_path, "wb") as f:
+                f.write(b"\x01" * 32)
+            for extra in ([], ["esp32 owb"], ["a" * 65]):
+                r = subprocess.run([sys.executable, SCRIPT, bin_path, out, *extra],
+                                   capture_output=True)
+                self.assertNotEqual(r.returncode, 0, extra)
+                self.assertFalse(os.path.exists(out), extra)
 
 
 if __name__ == "__main__":

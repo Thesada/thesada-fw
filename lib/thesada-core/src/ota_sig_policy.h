@@ -4,7 +4,8 @@
 // base64 signature decode. The signature check itself is injected, so the
 // header needs no crypto library and is host unit-testable.
 //
-// SCOPE: policy only. Nothing on the OTA path calls it yet, and no key ships.
+// OTAUpdate (pull) and HttpServer (POST /ota) call otaSigVerdict. No key ships,
+// and with an empty key list both paths install what they install today.
 // The encoder must match encode_signed_bytes in scripts/generate_manifest.py
 // byte for byte. tests/vectors/ota_sig_v1.json is the shared vector.
 // SPDX-License-Identifier: GPL-3.0-only
@@ -40,6 +41,7 @@ enum OtaSigResult : uint8_t {
   OTA_SIG_SIG_MALFORMED,
   OTA_SIG_ENCODE_CAP,
   OTA_SIG_INVALID,
+  OTA_SIG_IMAGE_MISMATCH,  // the uploaded bytes are not the signed size and sha256
 };
 
 // The manifest values a signature covers, plus the signature. url is left out
@@ -52,6 +54,19 @@ struct OtaSigFields {
   uint64_t size;
   const char* sha256;
   const char* sig;
+};
+
+// Base64 text of a 64-byte signature.
+#define OTA_SIG_B64_LEN 88
+
+// The signature fields of a manifest or an upload, copied out of their source
+// with otaSigCopyField. size 0 means none was given.
+struct OtaSigText {
+  char alg[OTA_SIG_FIELD_MAX + 1];
+  char keyId[OTA_SIG_FIELD_MAX + 1];
+  char target[OTA_SIG_FIELD_MAX + 1];
+  char sig[OTA_SIG_B64_LEN + 1];
+  uint64_t size;
 };
 
 // A trusted public key, compiled into the image.
@@ -83,6 +98,7 @@ inline const char* otaSigReason(OtaSigResult r) {
     case OTA_SIG_SIG_MALFORMED: return "sig_malformed";
     case OTA_SIG_ENCODE_CAP: return "encode_cap";
     case OTA_SIG_INVALID: return "sig_invalid";
+    case OTA_SIG_IMAGE_MISMATCH: return "image_mismatch";
   }
   return "unknown";
 }
@@ -223,4 +239,140 @@ inline OtaSigResult otaSigCheck(const OtaSigFields& f, const char* deviceTarget,
   if (enc != OTA_SIG_OK) return enc;
   if (!verify || !verify(key->pk, msg, msgLen, sig)) return OTA_SIG_INVALID;
   return OTA_SIG_OK;
+}
+
+// UNCHECKED: no key. DEV_UNSIGNED: dev build, unsigned manifest.
+// OBSERVED: keys without OTA_SIG_ENFORCE, checked and logged, installed as UNCHECKED.
+enum OtaSigVerdict : uint8_t {
+  OTA_SIG_UNCHECKED = 0,
+  OTA_SIG_ACCEPTED,
+  OTA_SIG_REFUSED,
+  OTA_SIG_DEV_UNSIGNED,
+  OTA_SIG_OBSERVED,
+};
+
+// in: fields. out: true when alg, key_id and sig are all absent or empty.
+inline bool otaSigUnsigned(const OtaSigFields& f) {
+  return (!f.alg || !*f.alg) && (!f.keyId || !*f.keyId) && (!f.sig || !*f.sig);
+}
+
+// in: fields, build target, keys and count, verifier, dev-mode flag, reason out.
+// out: UNCHECKED (no key), DEV_UNSIGNED (unsigned on a dev build), else otaSigCheck's verdict.
+inline OtaSigVerdict otaSigVerdict(const OtaSigFields& f, const char* deviceTarget,
+                                   const OtaSigKey* keys, size_t nKeys, OtaSigVerifyFn verify,
+                                   bool devMode, OtaSigResult* why) {
+  if (why) *why = OTA_SIG_OK;
+  if (nKeys == 0) return OTA_SIG_UNCHECKED;
+  if (devMode && otaSigUnsigned(f)) return OTA_SIG_DEV_UNSIGNED;
+  const OtaSigResult r = otaSigCheck(f, deviceTarget, keys, nKeys, verify);
+  if (why) *why = r;
+  return r == OTA_SIG_OK ? OTA_SIG_ACCEPTED : OTA_SIG_REFUSED;
+}
+
+// Rollout step 2 runs the check and only logs it, step 3 enforces it.
+// in: verdict, enforce build flag. out: ACCEPTED and REFUSED become OBSERVED
+// unless enforcing, an unknown value is REFUSED.
+// in: device verdict, reason. out: true when observe mode should check the image bytes
+// (a valid signature that enforce would install), never a refusal.
+inline bool otaSigObserveImage(OtaSigVerdict v, OtaSigResult why) {
+  return v == OTA_SIG_OBSERVED && why == OTA_SIG_OK;
+}
+
+inline OtaSigVerdict otaSigApplyMode(OtaSigVerdict v, bool enforce) {
+  switch (v) {
+    case OTA_SIG_UNCHECKED:
+    case OTA_SIG_DEV_UNSIGNED:
+      return v;
+    case OTA_SIG_ACCEPTED:
+    case OTA_SIG_REFUSED:
+      return enforce ? v : OTA_SIG_OBSERVED;
+    case OTA_SIG_OBSERVED:
+      return enforce ? OTA_SIG_REFUSED : v;
+  }
+  return OTA_SIG_REFUSED;
+}
+
+// What the device runs: otaSigVerdict, then the build's mode.
+// in: as otaSigVerdict plus the enforce flag. out: the verdict to act on.
+inline OtaSigVerdict otaSigDeviceVerdict(const OtaSigFields& f, const char* deviceTarget,
+                                         const OtaSigKey* keys, size_t nKeys,
+                                         OtaSigVerifyFn verify, bool devMode, bool enforce,
+                                         OtaSigResult* why) {
+  return otaSigApplyMode(otaSigVerdict(f, deviceTarget, keys, nKeys, verify, devMode, why),
+                         enforce);
+}
+
+// in: trusted key count, enforce build flag. out: "off", "observe" or "enforce".
+inline const char* otaSigModeName(size_t nKeys, bool enforce) {
+  if (nKeys == 0) return "off";
+  return enforce ? "enforce" : "observe";
+}
+
+// in: result. out: kebab-case refusal reason for status/ota, "sig-unknown" off the enum.
+inline const char* otaSigRefusal(OtaSigResult r) {
+  switch (r) {
+    case OTA_SIG_OK: return "sig-ok";
+    case OTA_SIG_ALG_MISSING: return "sig-alg-missing";
+    case OTA_SIG_ALG_REFUSED: return "sig-alg-refused";
+    case OTA_SIG_KEY_ID_MISSING: return "sig-key-id-missing";
+    case OTA_SIG_KEY_UNKNOWN: return "sig-key-unknown";
+    case OTA_SIG_TARGET_MISSING: return "sig-target-missing";
+    case OTA_SIG_TARGET_MISMATCH: return "sig-target-mismatch";
+    case OTA_SIG_FIELD_BAD: return "sig-field-bad";
+    case OTA_SIG_VERSION_BAD: return "sig-version-bad";
+    case OTA_SIG_SIZE_BAD: return "sig-size-bad";
+    case OTA_SIG_SHA_BAD: return "sig-sha256-bad";
+    case OTA_SIG_SIG_MISSING: return "sig-missing";
+    case OTA_SIG_SIG_MALFORMED: return "sig-malformed";
+    case OTA_SIG_ENCODE_CAP: return "sig-encode-cap";
+    case OTA_SIG_INVALID: return "sig-invalid";
+    case OTA_SIG_IMAGE_MISMATCH: return "sig-image-mismatch";
+  }
+  return "sig-unknown";
+}
+
+// The bytes that arrived against the signed values: exact size, then the digest.
+// in: signed sha256 hex, signed size, the 32-byte digest and byte count of the image.
+inline bool otaSigImageMatches(const char* signedSha, uint64_t signedSize,
+                               const uint8_t* digest, uint64_t gotSize) {
+  if (!signedSha || !digest || signedSize == 0 || gotSize != signedSize) return false;
+  if (strlen(signedSha) != OTA_SHA256_HEX_LEN) return false;
+  uint8_t diff = 0;
+  for (int i = 0; i < 32; i++) {
+    const int hi = otaSigHexNibble(signedSha[2 * i]);
+    const int lo = otaSigHexNibble(signedSha[2 * i + 1]);
+    if (hi < 0 || lo < 0) return false;
+    diff |= (uint8_t)(((hi << 4) | lo) ^ digest[i]);
+  }
+  return diff == 0;
+}
+
+// in: decimal text, as an upload header carries it. out: 1..0xFFFFFFFF, else 0.
+inline uint64_t otaSigParseSize(const char* s) {
+  if (!s || !*s) return 0;
+  uint64_t v = 0;
+  for (size_t i = 0; s[i]; i++) {
+    if (s[i] < '0' || s[i] > '9' || i >= 10) return 0;
+    v = v * 10u + (uint64_t)(s[i] - '0');
+  }
+  return v <= 0xFFFFFFFFull ? v : 0;
+}
+
+// Copy manifest text into a fixed buffer. Text that does not fit becomes "!",
+// which no field check or base64 decode accepts. in: buffer, capacity, text.
+// out: true when the text fit, a null text copies as "".
+inline bool otaSigCopyField(char* dst, size_t cap, const char* src) {
+  if (!dst || cap == 0) return false;
+  dst[0] = '\0';
+  if (!src) return true;
+  const size_t n = strlen(src);
+  if (n >= cap) {
+    if (cap >= 2) {
+      dst[0] = '!';
+      dst[1] = '\0';
+    }
+    return false;
+  }
+  memcpy(dst, src, n + 1);
+  return true;
 }

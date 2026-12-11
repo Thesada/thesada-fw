@@ -309,7 +309,8 @@ void test_every_result_has_its_own_reason(void) {
                               OTA_SIG_KEY_ID_MISSING, OTA_SIG_KEY_UNKNOWN, OTA_SIG_TARGET_MISSING,
                               OTA_SIG_TARGET_MISMATCH, OTA_SIG_FIELD_BAD, OTA_SIG_VERSION_BAD,
                               OTA_SIG_SIZE_BAD, OTA_SIG_SHA_BAD, OTA_SIG_SIG_MISSING,
-                              OTA_SIG_SIG_MALFORMED, OTA_SIG_ENCODE_CAP, OTA_SIG_INVALID};
+                              OTA_SIG_SIG_MALFORMED, OTA_SIG_ENCODE_CAP, OTA_SIG_INVALID,
+                              OTA_SIG_IMAGE_MISMATCH};
   const size_t n = sizeof(all) / sizeof(all[0]);
   for (size_t i = 0; i < n; i++) {
     const char* r = otaSigReason(all[i]);
@@ -319,6 +320,16 @@ void test_every_result_has_its_own_reason(void) {
     for (size_t j = 0; j < i; j++) TEST_ASSERT_NOT_EQUAL(0, strcmp(r, otaSigReason(all[j])));
   }
   TEST_ASSERT_EQUAL_STRING("unknown", otaSigReason((OtaSigResult)200));
+}
+
+// Observe checks the image only for a valid signature, never for a refusal or another mode.
+void test_observe_image_gate(void) {
+  TEST_ASSERT_TRUE(otaSigObserveImage(OTA_SIG_OBSERVED, OTA_SIG_OK));
+  TEST_ASSERT_FALSE(otaSigObserveImage(OTA_SIG_OBSERVED, OTA_SIG_INVALID));
+  TEST_ASSERT_FALSE(otaSigObserveImage(OTA_SIG_ACCEPTED, OTA_SIG_OK));
+  TEST_ASSERT_FALSE(otaSigObserveImage(OTA_SIG_REFUSED, OTA_SIG_INVALID));
+  TEST_ASSERT_FALSE(otaSigObserveImage(OTA_SIG_UNCHECKED, OTA_SIG_OK));
+  TEST_ASSERT_FALSE(otaSigObserveImage(OTA_SIG_DEV_UNSIGNED, OTA_SIG_OK));
 }
 
 int main(int, char**) {
@@ -343,5 +354,6 @@ int main(int, char**) {
   RUN_TEST(test_b64_strict);
   RUN_TEST(test_b64_refuses_noncanonical);
   RUN_TEST(test_every_result_has_its_own_reason);
+  RUN_TEST(test_observe_image_gate);
   return UNITY_END();
 }

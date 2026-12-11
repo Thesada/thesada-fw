@@ -77,8 +77,8 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install PlatformIO
-        run: make setup-py NO_PIPX=1
+      - name: Install PlatformIO and libsodium
+        run: make setup-py NO_PIPX=1 && make setup-sys
 
       - name: Run native unit tests
         run: make test-native
@@ -99,8 +99,8 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install PlatformIO and gcovr
-        run: make setup-py NO_PIPX=1
+      - name: Install PlatformIO, gcovr and libsodium
+        run: make setup-py NO_PIPX=1 && make setup-sys
 
       - name: Run coverage gate
         run: make coverage

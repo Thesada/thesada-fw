@@ -18,12 +18,15 @@ lib/thesada-core/src/cmd_config_policy.h        95
 lib/thesada-core/src/device_identity_policy.h    95
 lib/thesada-core/src/enroll_commit_policy.h     95
 lib/thesada-core/src/enroll_policy.h            95
+lib/thesada-core/src/file_source_policy.h       95
 lib/thesada-core/src/http_body_policy.h         95
 lib/thesada-core/src/http_fetch_policy.h        95
 lib/thesada-core/src/log_kv_policy.h            95
 lib/thesada-core/src/login_rate_policy.h        95
 lib/thesada-core/src/lora_dedup_policy.h        95
+lib/thesada-core/src/lora_units_policy.h        95
 lib/thesada-core/src/meshtastic_frame.h         95
+lib/thesada-core/src/module_gate_policy.h       95
 lib/thesada-core/src/cell_ntp_policy.h          95
 lib/thesada-core/src/cert_policy.h              95
 lib/thesada-core/src/ota_health_policy.h        95
@@ -52,6 +55,7 @@ lib/thesada-core/src/boot_wait_policy.h          95
 lib/thesada-core/src/http_url_policy.h          95
 lib/thesada-core/src/lua_timer_policy.h         95
 lib/thesada-core/src/lua_budget_policy.h        95
+lib/thesada-core/src/lua_mem_policy.h           95
 lib/thesada-core/src/temp_guard_policy.h        95
 lib/thesada-core/src/ads_sample_policy.h        95
 lib/thesada-core/src/config_write_policy.h       95
@@ -69,6 +73,8 @@ lib/thesada-core/src/module_begin_policy.h     95
 lib/thesada-core/src/deferred_reply_policy.h     95
 lib/thesada-core/src/client_call_policy.h        95
 lib/thesada-core/src/tls_policy.h                95
+lib/thesada-core/src/telegram_send_policy.h      95
 lib/thesada-core/src/ota_run_policy.h            95
 lib/thesada-core/src/config_wifi_policy.h        95
 lib/thesada-core/src/reboot_latch_policy.h       95
+lib/thesada-core/src/tls_alloc_policy.h         95

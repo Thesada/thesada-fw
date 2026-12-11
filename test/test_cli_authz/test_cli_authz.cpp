@@ -122,6 +122,8 @@ void test_password_denies_network_and_ota(void) {
   TEST_ASSERT_FALSE(cliAuthzPasswordCmdAllowed("net.http", false));
   TEST_ASSERT_FALSE(cliAuthzPasswordCmdAllowed("net.ping", false));
   TEST_ASSERT_FALSE(cliAuthzPasswordCmdAllowed("ota.check", false));
+  TEST_ASSERT_FALSE(cliAuthzPasswordCmdAllowed("telegram.test", false));
+  TEST_ASSERT_FALSE(cliAuthzPasswordCmdAllowed("telegram.last", false));
 }
 
 // config.set is not on the plain command list - it is handled by the payload

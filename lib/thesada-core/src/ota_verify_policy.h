@@ -43,13 +43,28 @@ inline OtaTlsMode otaTlsMode(bool haveCaCert, bool allowInsecure) {
   return allowInsecure ? OTA_TLS_INSECURE : OTA_TLS_REFUSED;
 }
 
+// Longest manifest version the 160-byte status/ota records hold whole.
+#define OTA_VERSION_MAX 32
+
+// in: manifest version. out: true when it is at most OTA_VERSION_MAX of
+// [A-Za-z0-9._+-], so it goes into every status/ota JSON record unescaped.
+inline bool otaVersionChars(const char* v) {
+  if (strlen(v) > OTA_VERSION_MAX) return false;
+  for (; *v; v++) {
+    const char c = *v;
+    const bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    c == '.' || c == '_' || c == '+' || c == '-';
+    if (!ok) return false;
+  }
+  return true;
+}
+
 // A manifest is usable iff version, url and sha256 are all present and
-// non-empty. `size` is optional: the cellular chunked Range path needs it, the
-// WiFi path falls back to Content-Length.
+// non-empty, and the version passes otaVersionChars. `size` is optional.
 inline bool otaManifestValid(const char* version, const char* url,
                              const char* sha256) {
   if (!version || !url || !sha256) return false;
-  return *version && *url && *sha256;
+  return *version && *url && *sha256 && otaVersionChars(version);
 }
 
 // Refuse a manifest body that would exceed the cap. Fed the running total so a

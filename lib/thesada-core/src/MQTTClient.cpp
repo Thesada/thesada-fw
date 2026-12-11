@@ -1,6 +1,9 @@
 // thesada-fw - MQTTClient.cpp
 // SPDX-License-Identifier: GPL-3.0-only
 #include "MQTTClient.h"
+#include "TlsHeal.h"
+#include "AllocStats.h"
+#include <esp_heap_caps.h>
 #include "cert_policy.h"
 #include "secret_heap.h"
 #include "SecretJson.h"
@@ -12,6 +15,7 @@
 #include "cli_page_policy.h"
 #include "cli_topics.h"
 #include "mqtt_topic_policy.h"
+#include "module_gate_policy.h"
 #include "cli_authz_policy.h"
 #include "Identity.h"
 #include "mqtt_rollback_policy.h"
@@ -27,6 +31,7 @@
 #include "OTAUpdate.h"
 #include "ota_ca_progmem.h"
 #include "TlsClient.h"
+#include "main_heap.h"
 #include <mbedtls/net_sockets.h>
 #include "Net.h"
 #include "reboot_latch_policy.h"
@@ -226,7 +231,7 @@ struct ClientCall : ClientCallScope {
 
 static void flushHeldCli();
 
-MQTTMessage      MQTTClient::_queue[MQTT_QUEUE_SIZE];
+PsramArray<MQTTMessage, MQTT_QUEUE_SIZE> MQTTClient::_queue;
 uint8_t          MQTTClient::_queueHead     = 0;
 uint8_t          MQTTClient::_queueTail     = 0;
 uint8_t          MQTTClient::_queueCount    = 0;
@@ -240,7 +245,7 @@ time_t           MQTTClient::_lastPublishTime = 0;
 uint16_t         MQTTClient::_bufferIn       = 4096;
 uint16_t         MQTTClient::_bufferOut      = 4096;
 
-MQTTSubTable     MQTTClient::_subs;
+PsramStatic<MQTTSubTable> MQTTClient::_subs;
 uint32_t         MQTTClient::_lastSuccessMs    = 0;
 uint32_t         MQTTClient::_connectedSinceMs = 0;
 uint32_t         MQTTClient::_lastHeapPublishMs = 0;
@@ -295,9 +300,9 @@ void MQTTClient::setCellularTransport(bool active) {
   if (active && _queueCount > 0) {
     // Samples buffered during the WiFi outage are stale, and replaying
     // them all at once would crowd the first seconds on the modem link.
-    // Sensors are level-triggered and refire, alerts do not, so they stay.
+    // Sensors are level-triggered and refire. Alerts and status/ota do not, so they stay.
     const unsigned dropped =
-        mqttQueueKeepAlerts(_queue, MQTT_QUEUE_SIZE, _queueHead, _queueTail, _queueCount);
+        mqttQueueKeepAlerts(_queue.data(), MQTT_QUEUE_SIZE, _queueHead, _queueTail, _queueCount);
     Log::kvf(TAG, "mqtt.queue_dropped reason=cellular_handoff count=%u kept=%u", dropped,
              (unsigned)_queueCount);
   }
@@ -307,8 +312,18 @@ void MQTTClient::setCellularTransport(bool active) {
   _lastAttempt   = millis() - RETRY_MIN_MS;
 }
 
-void MQTTClient::dropSession() {
+static bool     s_rejoinOwed   = false;
+static uint32_t s_rejoinOwedAt = 0;
+
+void MQTTClient::dropSession(const char* by) {
   ClientCall c;
+  if (_connectedSinceMs > 0) {
+    Log::kvf(TAG, "mqtt.state_change from=connected to=disconnected reason=drop by=%s uptime_s=%lu",
+             by ? by : "?", (unsigned long)((millis() - _connectedSinceMs) / 1000));
+    _connectedSinceMs = 0;
+    s_rejoinOwed      = true;
+    s_rejoinOwedAt    = millis();
+  }
   _client.disconnect();
   closeSession();
 }
@@ -316,6 +331,7 @@ void MQTTClient::dropSession() {
 static uint32_t s_tlsHoldSince = 0;
 static uint32_t s_tlsHoldMs    = 0;
 static std::atomic<uint32_t> s_tlsHoldPins{0};
+static bool     s_tlsDropped   = false;
 
 // out: true while no reconnect may start a TLS session.
 static bool tlsHeldNow() {
@@ -324,11 +340,16 @@ static bool tlsHeldNow() {
 
 bool MQTTClient::yieldTlsHeap(const char* why, uint32_t holdMs) {
   const uint32_t maxAlloc = ESP.getMaxAllocHeap();
-  const TlsYield plan = tlsHeapYieldPlan(_client.connected(), maxAlloc, s_clientCalls.busy());
+  const uint32_t psramMax =
+      TlsHeal::mode() == TLS_ALLOC_PSRAM ? heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) : 0;
+  const TlsYield plan = tlsHeapYieldPlan(_client.connected(), maxAlloc, s_clientCalls.busy(), psramMax);
   if (plan == TLS_YIELD_NONE) return false;
   Log::kvfw(TAG, "mqtt.tls_heap_yield by=%s max_alloc=%u hold_ms=%u drop=%d", why ? why : "?",
             (unsigned)maxAlloc, (unsigned)holdMs, plan == TLS_YIELD_DROP ? 1 : 0);
-  if (plan == TLS_YIELD_DROP) dropSession();
+  if (plan == TLS_YIELD_DROP) {
+    dropSession(why);
+    s_tlsDropped = true;
+  }
   s_tlsHoldSince = millis();
   s_tlsHoldMs    = holdMs;
   if (plan == TLS_YIELD_DROP) delay(200);  // TCP teardown frees the mbedtls context
@@ -343,9 +364,41 @@ void MQTTClient::unpinTlsHold() {
   }
 }
 
+bool MQTTClient::tlsPinned() { return s_tlsHoldPins.load() > 0; }
+
+bool MQTTClient::rejoinOwed() { return mqttRejoinOwed(s_rejoinOwed, millis() - s_rejoinOwedAt); }
+
+static constexpr uint8_t MQTT_SESSION_TOPICS = 2;
+static const char* s_sessionTopics[MQTT_SESSION_TOPICS] = {};
+
+bool MQTTClient::listEverySession(const char* suffix) {
+  for (auto& s : s_sessionTopics) {
+    if (s && strcmp(s, suffix) == 0) return true;
+    if (!s) {
+      s = suffix;
+      if (_client.connected()) listSessionTopics();
+      return true;
+    }
+  }
+  Log::kvfw(TAG, "mqtt.session_topic_refused reason=full suffix=%s", suffix);
+  return false;
+}
+
+// Puts each registered suffix under the current prefix into this session's manifest.
+void MQTTClient::listSessionTopics() {
+  const char* prefix = Config::get()["mqtt"]["topic_prefix"] | "thesada/node";
+  for (const char* s : s_sessionTopics) {
+    char topic[MQTT_TOPIC_CAP];
+    if (s && formatTopic(topic, sizeof(topic), "%s/%s", prefix, s)) recordRetainedTopic(topic);
+  }
+}
+
+// Ends the hold. Only a yield that cut our session resets the backoff.
 void MQTTClient::releaseTlsHeap() {
   if (s_tlsHoldMs == 0) return;
-  s_tlsHoldMs   = 0;
+  s_tlsHoldMs = 0;
+  if (!s_tlsDropped) return;
+  s_tlsDropped   = false;
   _retryInterval = RETRY_MIN_MS;
   _lastAttempt   = millis() - RETRY_MIN_MS;
 }
@@ -394,7 +447,7 @@ static void cliInboundHandler(const char* topic, const char* payload) {
 
 // Staged cmd/config body. Copied out of the client callback, applied on the
 // next loop tick so LittleFS and Config::replace never run inside PubSubClient.
-static char _cmdConfigBuf[CMD_CONFIG_MAX];
+static PsramArray<char, CMD_CONFIG_MAX> _cmdConfigBuf;
 static bool _cmdConfigPending = false;
 
 // Copy a verified-TLS JSON object into the staging buffer.
@@ -419,7 +472,7 @@ static void cmdConfigInbound(const char* topic, const char* payload) {
     Log::warn(TAG, "mqtt.cmd_config_refused reason=busy");
     return;
   }
-  memcpy(_cmdConfigBuf, payload, n);
+  memcpy(_cmdConfigBuf.data(), payload, n);
   _cmdConfigBuf[n] = '\0';
   _cmdConfigPending = true;
 }
@@ -688,7 +741,7 @@ void MQTTClient::begin() {
 
   // Drop the core slots, then put OTA back: main.cpp registers it before MQTT
   // for heap reasons, so without this ota.cmd_topic is dead for the whole boot.
-  _subs.removeOwner(MQTT_SUB_OWNER_CORE);
+  _subs->removeOwner(MQTT_SUB_OWNER_CORE);
   OTAUpdate::registerCommandTopic();
 
   EventBus::subscribe("alert", [](JsonObject data) {
@@ -1033,7 +1086,15 @@ void MQTTClient::connect() {
     }
   }
   esp_task_wdt_reset();
+#ifdef THESADA_FAULT_NO_BROKER
+  // Bench fault build only: never reach the broker, so the broker-never rollback must run.
+  if (dialed) closeSession();
+  dialed = false;
+#endif
   s_transport = transport;
+#ifdef MQTT_TLS
+  if (resolved) TlsHeal::note(s_tls);
+#endif
 
   // Broker uses CN as username (use_identity_as_username) when mTLS is
   // active - sending user/pass alongside is redundant and confusing.
@@ -1084,6 +1145,10 @@ void MQTTClient::connect() {
     _manifestPublished    = false;
     _manifestDirty        = false;
     _manifestDirtySinceMs = 0;
+    listSessionTopics();
+    // A drop whose owner never released is over now that a session is back.
+    s_tlsDropped = false;
+    s_rejoinOwed = false;
 
     resubscribeAll();
     // force=true: WiFi reconnect must not be blocked by a stale cellular flag.
@@ -1172,7 +1237,7 @@ void MQTTClient::loop() {
   connected();  // refreshes _connCache once per tick
   if (_cmdConfigPending) {
     _cmdConfigPending = false;
-    mqttApplyCmdConfig(_cmdConfigBuf);
+    mqttApplyCmdConfig(_cmdConfigBuf.data());
   }
 #ifdef MQTT_TLS
   // Persist the clock floor at most daily (see clock_floor_policy.h). The
@@ -1310,8 +1375,10 @@ void MQTTClient::loop() {
 
   if (_connectedSinceMs > 0) {
     uint32_t uptime = (millis() - _connectedSinceMs) / 1000;
-    Log::kvfw(TAG, "mqtt.state_change from=connected to=disconnected reason=connection_lost uptime_s=%lu",
-              (unsigned long)uptime);
+    // tls_err is why the session closed: -26624 write timeout, 0 transport or peer close.
+    Log::kvfw(TAG, "mqtt.state_change from=connected to=disconnected reason=connection_lost uptime_s=%lu "
+              "tls_err=%d main_free=%u main_max=%u", (unsigned long)uptime, s_tls.lastError(),
+              (unsigned)mainHeapFree(), (unsigned)mainHeapLargest());
     _connectedSinceMs = 0;
   }
 
@@ -1354,15 +1421,16 @@ void MQTTClient::publish(const char* topic, const char* payload) {
 // Publish retained. Records the topic in the manifest so a device-delete
 // sweep can clear it. Dropped while no session is up: the retained set is
 // republished in full on every connect.
-void MQTTClient::publishRetained(const char* topic, const char* payload) {
+bool MQTTClient::publishRetained(const char* topic, const char* payload) {
   if (!topic || !*topic) {
     Log::warn(TAG, "mqtt.publish_refused reason=empty_topic");
-    return;
+    return false;
   }
   ClientCall c;
-  if (!_client.connected()) return;
-  _client.publish(topic, (const uint8_t*)payload, strlen(payload), true);
+  if (!_client.connected()) return false;
+  const bool ok = _client.publish(topic, (const uint8_t*)payload, strlen(payload), true);
   recordRetainedTopic(topic);
+  return ok;
 }
 
 bool MQTTClient::publishNow(const char* topic, const char* payload) {
@@ -1474,13 +1542,13 @@ void MQTTClient::subscribe(const char* topic, MQTTCallback callback, uint8_t own
               topic ? (unsigned)strlen(topic) : 0u, (unsigned)MQTT_TOPIC_CAP);
     return;
   }
-  if (!_subs.add(topic, callback, owner)) {
+  if (!_subs->add(topic, callback, owner)) {
     Log::kvfe(TAG, "mqtt.sub_rejected reason=max_subs max=%d", MQTT_MAX_SUBS);
     return;
   }
 
   Log::kvf(TAG, "mqtt.sub_registered topic=%s count=%d max=%d",
-           topic, _subs.count(), MQTT_MAX_SUBS);
+           topic, _subs->count(), MQTT_MAX_SUBS);
 
   // No _client.loop() here: it dispatches inbound messages, and a Lua caller
   // would run callbacks, or a reload, inside the chunk still on the stack.
@@ -1488,11 +1556,11 @@ void MQTTClient::subscribe(const char* topic, MQTTCallback callback, uint8_t own
 }
 
 void MQTTClient::unsubscribeOwner(uint8_t owner) {
-  const uint8_t freed = _subs.removeOwner(owner, [](const char* topic) {
+  const uint8_t freed = _subs->removeOwner(owner, [](const char* topic) {
     if (_client.connected()) _client.unsubscribe(topic);
   });
   Log::kvf(TAG, "mqtt.sub_freed owner=%u slots=%u count=%d max=%d", (unsigned)owner,
-           (unsigned)freed, _subs.count(), MQTT_MAX_SUBS);
+           (unsigned)freed, _subs->count(), MQTT_MAX_SUBS);
 }
 
 // ---------------------------------------------------------------------------
@@ -1506,7 +1574,7 @@ void MQTTClient::matchAndDispatch(const char* topic, const char* payload) {
   _rxRingHead = (_rxRingHead + 1) % RX_RING_SIZE;
   if (_rxRingCount < RX_RING_SIZE) _rxRingCount++;
 
-  _subs.dispatch(topic, payload);
+  _subs->dispatch(topic, payload);
 }
 
 void MQTTClient::onMessage(char* topic, uint8_t* payload, unsigned int length) {
@@ -2059,7 +2127,7 @@ void MQTTClient::reinitSubscriptions() {
     Log::kvf(TAG, "mqtt.state_change from=connected to=disconnected reason=sub_reinit");
   }
 
-  _subs.removeOwner(MQTT_SUB_OWNER_CORE);
+  _subs->removeOwner(MQTT_SUB_OWNER_CORE);
 
   JsonObject  cfg    = Config::get();
   const char* prefix = cfg["mqtt"]["topic_prefix"] | "thesada/node";
@@ -2079,7 +2147,7 @@ void MQTTClient::reinitSubscriptions() {
 }
 
 void MQTTClient::resubscribeAll() {
-  _subs.forEachActive([](const char* topic) {
+  _subs->forEachActive([](const char* topic) {
     _client.subscribe(topic);
     Log::kvf(TAG, "mqtt.sub_resubscribed topic=%s", topic);
   });
@@ -2110,6 +2178,8 @@ void MQTTClient::publishDiscovery() {
 
   char availTopic[MQTT_TOPIC_CAP];
   if (!formatTopic(availTopic, sizeof(availTopic), "%s/status", prefix)) return;
+  const uint32_t t0 = millis();
+  unsigned failed   = 0;
 
   auto makeSlug = [](const char* name, char* slug, size_t sz) {
     strncpy(slug, name, sz - 1);
@@ -2147,7 +2217,7 @@ void MQTTClient::publishDiscovery() {
 
     String payload;
     serializeJson(doc, payload);
-    publishRetained(topic, payload.c_str());
+    if (!publishRetained(topic, payload.c_str())) failed++;
     // Drain TCP between retained publishes; CYD 1024 B buffers overflow
     // without this and spam EAGAIN. No-op but harmless on cellular path.
     if (_client.connected()) _client.loop();
@@ -2206,8 +2276,7 @@ void MQTTClient::publishDiscovery() {
     }
   }
 
-  bool battEnabled = cfg["battery"]["enabled"] | true;
-  if (battEnabled) {
+  if (haBatteryDiscoveryOn(cfg)) {
     snprintf(uid, sizeof(uid), "%s_battery_percent", devId);
     if (formatTopic(stBuf, sizeof(stBuf), "%s/sensor/battery/percent", prefix))
       disc("sensor", uid, "Battery", stBuf, "%", "battery", "measurement");
@@ -2282,7 +2351,8 @@ void MQTTClient::publishDiscovery() {
 
   publishHeapStats();
 
-  Log::info(TAG, "mqtt.ha_discovery_published");
+  Log::kvf(TAG, "mqtt.ha_discovery_published ms=%lu failed=%u main_free=%u main_max=%u",
+           (unsigned long)(millis() - t0), failed, (unsigned)mainHeapFree(), (unsigned)mainHeapLargest());
 }
 
 // ---------------------------------------------------------------------------
@@ -2325,6 +2395,22 @@ void MQTTClient::publishHeapStats() {
 
   if (formatTopic(topic, sizeof(topic), "%s/sensor/heap/psram_free", prefix)) {
     snprintf(value, sizeof(value), "%lu", (unsigned long)freePsram);
+    publish(topic, value);
+  }
+
+  // Internal pool and PSRAM separately. PSRAM blocks are the TLS budget when tls.psram is on.
+  struct HeapStat { const char* suffix; uint32_t v; };
+  const HeapStat extra[] = {
+      {"main_free", mainHeapFree()},
+      {"main_max_block", mainHeapLargest()},
+      {"psram_max_block", (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)},
+      {"psram_min_free", (uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM)},
+      {"alloc_fail_count", AllocStats::count()},
+      {"tls_psram", TlsHeal::mode() == TLS_ALLOC_PSRAM ? 1u : 0u},
+  };
+  for (const HeapStat& s : extra) {
+    if (!formatTopic(topic, sizeof(topic), "%s/sensor/heap/%s", prefix, s.suffix)) continue;
+    snprintf(value, sizeof(value), "%lu", (unsigned long)s.v);
     publish(topic, value);
   }
 
@@ -2449,7 +2535,9 @@ void MQTTClient::publishDeviceInfo() {
     "\"build_time\":\"%s %s\","
     "\"config_hash\":\"%s\","
     "\"scripts_main_hash\":\"%s\","
-    "\"scripts_rules_hash\":\"%s\"}",
+    "\"scripts_rules_hash\":\"%s\","
+    "\"ota_dev_mode\":%s,"
+    "\"ota_sig\":\"%s\"}",
     FIRMWARE_VERSION,
     chipModel,
     board,
@@ -2461,7 +2549,9 @@ void MQTTClient::publishDeviceInfo() {
     __DATE__, __TIME__,
     configHash,
     mainHash,
-    rulesHash);
+    rulesHash,
+    OTAUpdate::sigDevMode() ? "true" : "false",
+    OTAUpdate::sigMode());
 
   char topic[MQTT_TOPIC_CAP];
   if (!formatTopic(topic, sizeof(topic), "%s/info", prefix)) return;

@@ -30,7 +30,6 @@
 #include <AsyncWebSocket.h>
 #include <Update.h>
 #include <LittleFS.h>
-#include <SD_MMC.h>
 #include <WiFi.h>
 #include <mbedtls/platform_util.h>
 #include <esp_timer.h>
@@ -38,12 +37,17 @@
 #include <enroll_policy.h>
 #include <config_load_policy.h>
 #include <config_write_policy.h>
+#include <file_source_policy.h>
 #include <web_snapshot_policy.h>
 #include <shell_mode_policy.h>
 #include <glob_policy.h>
 #include <deferred_reply_policy.h>
 #include <json_payload_policy.h>
 #include <ota_run_policy.h>
+#include <ota_sig_policy.h>
+#ifdef ENABLE_OTA_SIG
+#include <sodium.h>
+#endif
 #include <mbedtls/base64.h>
 #include <string.h>
 #include <atomic>
@@ -316,6 +320,49 @@ static bool _checkAuth(AsyncWebServerRequest* req, bool hasSideEffect = false,
 enum RouteAuth { ROUTE_AUTH_OK, ROUTE_AUTH_DENIED, ROUTE_AUTH_LOCKED };
 // The /ota chunk-0 marker when auth passed but Update has another owner.
 static const uint8_t OTA_MARK_BUSY = 0xB0;
+// The /ota marker when the signature or the signed image check refused the upload.
+static const uint8_t OTA_MARK_SIG = 0xB1;
+
+// Per-upload state in _tempObject, freed by the request. mark is first: the
+// reply handler reads it as the marker byte.
+struct OtaUpload {
+  uint8_t mark;
+  uint8_t sigWhy;        // OtaSigResult behind OTA_MARK_SIG
+  bool signedImage;      // the headers carried a valid signature
+  bool observeImage;     // observe mode with a valid signature: check the bytes, log only
+  bool done;             // the first file part ended, later parts are dropped
+  uint64_t size;         // signed size
+  uint64_t got;          // bytes received
+  char sha256[OTA_SHA256_HEX_LEN + 1];
+#ifdef ENABLE_OTA_SIG
+  crypto_hash_sha256_state hash;
+#endif
+};
+
+static const char* _hdr(AsyncWebServerRequest* req, const char* name) {
+  const AsyncWebHeader* h = req->getHeader(name);
+  return h ? h->value().c_str() : nullptr;
+}
+
+// The signature fields of an upload come as X-OTA-* headers (scripts/ota_upload.py).
+// in: request, state. out: the verdict, the signed size and sha256 kept in up.
+static OtaSigVerdict _otaUploadVerify(AsyncWebServerRequest* req, OtaUpload* up) {
+  OtaSigText t;
+  memset(&t, 0, sizeof(t));
+  char version[OTA_SIG_FIELD_MAX + 1];
+  otaSigCopyField(t.alg, sizeof(t.alg), _hdr(req, "X-OTA-Alg"));
+  otaSigCopyField(t.keyId, sizeof(t.keyId), _hdr(req, "X-OTA-Key-Id"));
+  otaSigCopyField(t.target, sizeof(t.target), _hdr(req, "X-OTA-Target"));
+  otaSigCopyField(t.sig, sizeof(t.sig), _hdr(req, "X-OTA-Sig"));
+  otaSigCopyField(version, sizeof(version), _hdr(req, "X-OTA-Version"));
+  otaSigCopyField(up->sha256, sizeof(up->sha256), _hdr(req, "X-OTA-Sha256"));
+  up->size = otaSigParseSize(_hdr(req, "X-OTA-Size"));
+  const OtaSigFields f = {t.alg, t.keyId, t.target, version, up->size, up->sha256, t.sig};
+  OtaSigResult why = OTA_SIG_OK;
+  const OtaSigVerdict v = OTAUpdate::verifySignature(f, &why);
+  up->sigWhy = (uint8_t)why;
+  return v;
+}
 
 // Every route handler authenticates here: lockout first, one count per offered wrong credential.
 // chunk0Accepted: a body whose first chunk passed, re-checked at completion, counts no guess.
@@ -419,22 +466,23 @@ static const char* _bodyOrReply(AsyncWebServerRequest* req, size_t maxBytes) {
 
 // Write len bytes to path through ".upload.tmp" in the same directory, so a
 // failed write leaves the old file. in: fs, path, body. out: bytes on disk.
-static bool _fileWriteAtomic(bool lfs, const char* path, const char* data, size_t len,
+static bool _fileWriteAtomic(fs::FS& fs, const char* path, const char* data, size_t len,
                              size_t* onDisk) {
+  const bool lfs = &fs == &LittleFS;
   char tmp[192];
   char bak[192];
   if (!uploadTmpPath(tmp, sizeof(tmp), path) ||
       !uploadStagePath(bak, sizeof(bak), path, UPLOAD_BAK_NAME)) return false;
-  File f = lfs ? LittleFS.open(tmp, FILE_WRITE) : SD_MMC.open(tmp, FILE_WRITE);
+  File f = fs.open(tmp, FILE_WRITE);
   if (!f) return false;
   size_t written = len ? f.write((const uint8_t*)data, len) : 0;
   f.close();
   // fclose does the real write and drops its result. Read the size back.
   size_t got = 0;
-  File chk = lfs ? LittleFS.open(tmp, FILE_READ) : SD_MMC.open(tmp, FILE_READ);
+  File chk = fs.open(tmp, FILE_READ);
   if (chk) { got = chk.size(); chk.close(); }
   if (!fileWriteLanded(written, got, len)) {
-    if (lfs) LittleFS.remove(tmp); else SD_MMC.remove(tmp);
+    fs.remove(tmp);
     return false;
   }
   if (lfs) {
@@ -446,10 +494,11 @@ static bool _fileWriteAtomic(bool lfs, const char* path, const char* data, size_
   // FAT cannot rename onto an existing name, so the old file is parked as
   // .upload.bak first (fatCommit). Some copy survives every failing step.
   struct SdOps {
-    bool exists(const char* p) { return SD_MMC.exists(p); }
-    bool remove(const char* p) { return SD_MMC.remove(p); }
-    bool rename(const char* a, const char* b) { return SD_MMC.rename(a, b); }
-  } sd;
+    fs::FS& fs;
+    bool exists(const char* p) { return fs.exists(p); }
+    bool remove(const char* p) { return fs.remove(p); }
+    bool rename(const char* a, const char* b) { return fs.rename(a, b); }
+  } sd{fs};
   switch (fatCommit(sd, tmp, bak, path)) {
     case FAT_COMMIT_OK:
       break;
@@ -464,6 +513,47 @@ static bool _fileWriteAtomic(bool lfs, const char* path, const char* data, size_
   }
   *onDisk = got;
   return true;
+}
+
+// Where an /api/file(s) request lands: the filesystem and the path on it.
+struct FileTarget {
+  fs::FS* fs = nullptr;
+  String  path;
+};
+
+// Route source= and path through the Shell mount registry, like fs.*, so the
+// card is reached on whichever bus SDModule mounted. littlefs is LittleFS as
+// named. in: request, pathSafe path ("/" lists a root), listing reply shape.
+// out: false with the reply sent.
+static bool _fileTargetOrReply(AsyncWebServerRequest* req, const String& path, bool listing,
+                               FileTarget& t) {
+  const AsyncWebParameter* p = req->getParam("source");
+  const FileSource src = fileSourceParse(p ? p->value().c_str() : nullptr);
+  if (src == FILE_SOURCE_LITTLEFS) {
+    t.fs = &LittleFS;
+    t.path = path;
+    return true;
+  }
+  char shellPath[192];
+  if (!fileSourceShellPath(src, path.c_str(), shellPath, sizeof(shellPath))) {
+    req->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid path\"}");
+    return false;
+  }
+  fs::FS* fs = Shell::resolveFS(shellPath);
+  if (!fileSourceServed(src, fs == &LittleFS)) {
+    if (listing) req->send(200, "application/json", "{\"error\":\"SD not mounted\"}");
+    else req->send(404, "application/json", "{\"ok\":false,\"error\":\"SD not mounted\"}");
+    return false;
+  }
+  t.fs = fs;
+  t.path = Shell::stripPrefix(shellPath);
+  return true;
+}
+
+// out: the filesystem mounted at the SD prefix, nullptr when no card is.
+static fs::FS* _sdFs() {
+  fs::FS* fs = Shell::resolveFS(FILE_SOURCE_SD_PREFIX);
+  return fs == &LittleFS ? nullptr : fs;
 }
 
 // Ceiling for a deferred reply. The job still runs after a 504.
@@ -949,10 +1039,7 @@ void HttpServer::setupRoutes() {
     _webSnapRead(snap);
     mbedtls_platform_zeroize(snap.passCfg, sizeof(snap.passCfg));
     const char* devName = snap.devName;
-    bool sdAvail = false;
-#ifdef ENABLE_SD
-    sdAvail = SD_MMC.cardType() != CARD_NONE;
-#endif
+    const bool sdAvail = _sdFs() != nullptr;
     char buf[160];
     snprintf(buf, sizeof(buf),
       "{\"version\":\"%s\",\"build\":\"%s %s\",\"device\":\"%s\",\"sd\":%s}",
@@ -1053,7 +1140,8 @@ void HttpServer::setupRoutes() {
       req->send(200, "application/json", "{\"ok\":false,\"error\":\"read failed\"}");
       return;
     }
-    File dst = SD_MMC.open("/config_backup.json", FILE_WRITE);
+    fs::FS* sd = _sdFs();
+    File dst = sd ? sd->open("/config_backup.json", FILE_WRITE) : File();
     if (!dst) {
       src.close();
       req->send(200, "application/json", "{\"ok\":false,\"error\":\"SD write failed - is card mounted?\"}");
@@ -1151,6 +1239,13 @@ void HttpServer::setupRoutes() {
         req->send(409, "application/json", "{\"ok\":false,\"error\":\"an OTA update is already running, retry later\"}");
         return;
       }
+      if (mark && *mark == OTA_MARK_SIG) {
+        char resp[96];
+        snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}",
+                 otaSigRefusal((OtaSigResult)((const OtaUpload*)mark)->sigWhy));
+        req->send(403, "application/json", resp);
+        return;
+      }
       if (mark && *mark != ROUTE_AUTH_OK) { _replyDenied(req, *mark == ROUTE_AUTH_LOCKED); return; }
       // An accepted chunk 0 settles auth: a lockout started meanwhile by other
       // requests must not skip the restart into the image just flashed.
@@ -1170,13 +1265,33 @@ void HttpServer::setupRoutes() {
     },
     [](AsyncWebServerRequest* req, const String& filename,
        size_t index, uint8_t* data, size_t len, bool final) {
-      // Upload chunks arrive BEFORE the onRequest auth check fires, so auth
-      // must be enforced here. _tempObject doubles as the per-request
-      // marker: the chunk-0 RouteAuth on the heap, freed by the request destructor.
-      // Only ROUTE_AUTH_OK lets a chunk through, NULL drops every chunk.
+      // Chunks arrive before onRequest auth: _tempObject (chunk-0 RouteAuth) gates them here.
+      // Only ROUTE_AUTH_OK passes. Each multipart part restarts at index 0, only the first counts.
+      if (index == 0 && req->_tempObject) {
+        OtaUpload* first = (OtaUpload*)req->_tempObject;
+        if (first->mark == ROUTE_AUTH_OK) first->done = true;
+        return;
+      }
+      if (req->_tempObject && ((OtaUpload*)req->_tempObject)->done) return;
       if (index == 0) {
-        uint8_t* mark = (uint8_t*)malloc(1);
+        OtaUpload* up = (OtaUpload*)calloc(1, sizeof(OtaUpload));
+        uint8_t* mark = up ? &up->mark : nullptr;
         if (mark) *mark = (uint8_t)_authCounted(req);
+        // With a key compiled in, an upload needs a valid signature before any byte is written.
+        if (mark && *mark == ROUTE_AUTH_OK) {
+          const OtaSigVerdict v = _otaUploadVerify(req, up);
+          if (v == OTA_SIG_REFUSED) {
+            *mark = OTA_MARK_SIG;
+            Log::kvfw(TAG, "web.ota_upload_refused reason=sig why=%s",
+                      otaSigReason((OtaSigResult)up->sigWhy));
+          }
+          if (v == OTA_SIG_DEV_UNSIGNED) Log::warn(TAG, "ota.sig_dev_unsigned path=upload");
+          up->signedImage  = v == OTA_SIG_ACCEPTED;
+          up->observeImage = otaSigObserveImage(v, (OtaSigResult)up->sigWhy);
+          if (up->observeImage) Log::kvf(TAG, "ota.sig_observe path=upload why=ok");
+          else if (v == OTA_SIG_OBSERVED)
+            Log::kvfw(TAG, "ota.sig_observe path=upload why=%s", otaSigReason((OtaSigResult)up->sigWhy));
+        }
         // A pull OTA or another upload already drives Update: drop every chunk.
         if (mark && *mark == ROUTE_AUTH_OK) {
           if (!OTAUpdate::claimUpdate(OTA_OWNER_UPLOAD)) {
@@ -1190,30 +1305,60 @@ void HttpServer::setupRoutes() {
             });
           }
         }
-        req->_tempObject = mark;
+        req->_tempObject = up;
       }
-      if (req->_tempObject == nullptr || *(const uint8_t*)req->_tempObject != ROUTE_AUTH_OK) {
-        if (index == 0 && (!req->_tempObject || *(const uint8_t*)req->_tempObject != OTA_MARK_BUSY)) {
+      OtaUpload* up = (OtaUpload*)req->_tempObject;
+      if (up == nullptr || up->mark != ROUTE_AUTH_OK) {
+        if (index == 0 && (!up || (up->mark != OTA_MARK_BUSY && up->mark != OTA_MARK_SIG))) {
           Log::warn(TAG, "web.ota_upload_refused reason=unauthorized");
         }
         return;
       }
       if (index == 0) {
-        // Use content length from request if available, otherwise unknown
-        size_t totalSize = req->contentLength();
-        Log::kvf(TAG, "web.ota_upload_start file=%s bytes=%u",
-                 filename.c_str(), (unsigned)totalSize);
+        // A signed upload is exactly its signed size, else the content length when known.
+        size_t totalSize = up->signedImage ? (size_t)up->size : req->contentLength();
+        Log::kvf(TAG, "web.ota_upload_start file=%s bytes=%u signed=%d",
+                 filename.c_str(), (unsigned)totalSize, (int)up->signedImage);
+#ifdef ENABLE_OTA_SIG
+        if (up->signedImage || up->observeImage) crypto_hash_sha256_init(&up->hash);
+#endif
         if (!Update.begin(totalSize > 0 ? totalSize : UPDATE_SIZE_UNKNOWN)) {
           Log::kvfe(TAG, "web.ota_begin_failed err=\"%s\"", Update.errorString());
         }
       }
+#ifdef ENABLE_OTA_SIG
+      if (up->signedImage || up->observeImage) {
+        crypto_hash_sha256_update(&up->hash, data, len);
+        up->got += len;
+      }
+#endif
       if (Update.isRunning()) {
         if (Update.write(data, len) != len) {
           Log::kvfe(TAG, "web.ota_write_failed err=\"%s\"", Update.errorString());
         }
       }
       if (final) {
-        if (Update.end(true)) {
+        up->done = true;
+        bool imageOk = true;
+#ifdef ENABLE_OTA_SIG
+        if (up->signedImage || up->observeImage) {
+          uint8_t digest[32];
+          crypto_hash_sha256_final(&up->hash, digest);
+          imageOk = otaSigImageMatches(up->sha256, up->size, digest, up->got);
+          if (!imageOk && up->observeImage) {
+            Log::kvfw(TAG, "ota.sig_observe path=upload why=image_mismatch bytes=%u", (unsigned)up->got);
+            imageOk = true;
+          }
+        }
+#endif
+        if (!imageOk) {
+          // The bytes are not the signed image: never reaches Update.end().
+          if (Update.isRunning()) Update.abort();
+          up->mark = OTA_MARK_SIG;
+          up->sigWhy = (uint8_t)OTA_SIG_IMAGE_MISMATCH;
+          Log::kvfe(TAG, "web.ota_upload_refused reason=sig why=image_mismatch bytes=%u",
+                    (unsigned)up->got);
+        } else if (Update.end(true)) {
           Log::kvf(TAG, "web.ota_upload_done bytes=%u", (unsigned)(index + len));
         } else {
           Log::kvfe(TAG, "web.ota_upload_failed err=\"%s\"", Update.errorString());
@@ -1226,14 +1371,11 @@ void HttpServer::setupRoutes() {
   // Query param: source=sd (default) or source=littlefs or source=scripts
   server.on("/api/files", HTTP_GET, [](AsyncWebServerRequest* req) {
     if (!_authOrReply(req)) return;
-    String src = req->hasParam("source") ? req->getParam("source")->value() : "sd";
-    bool useLFS     = (src == "littlefs");
-    bool useScripts = (src == "scripts");
-    File root = useScripts ? LittleFS.open("/scripts")
-              : useLFS     ? LittleFS.open("/")
-                           : SD_MMC.open("/");
+    FileTarget t;
+    if (!_fileTargetOrReply(req, "/", /*listing=*/true, t)) return;
+    File root = t.fs->open(t.path.c_str());
     if (!root || !root.isDirectory()) {
-      req->send(200, "application/json", (useLFS || useScripts) ? "{\"error\":\"LittleFS not mounted\"}" : "{\"error\":\"SD not mounted\"}");
+      req->send(200, "application/json", t.fs == &LittleFS ? "{\"error\":\"LittleFS not mounted\"}" : "{\"error\":\"SD not mounted\"}");
       return;
     }
     String json = "[";
@@ -1261,16 +1403,13 @@ void HttpServer::setupRoutes() {
     if (!req->hasParam("path")) { req->send(400, "text/plain", "missing path"); return; }
     String path = req->getParam("path")->value();
     if (!_pathSafe(path)) { req->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid path\"}"); return; }
-    String src = req->hasParam("source") ? req->getParam("source")->value() : "sd";
-    bool useLFS     = (src == "littlefs");
-    bool useScripts = (src == "scripts");
-    if (useScripts) path = "/scripts" + path;
-    fs::FS& rfs = (useLFS || useScripts) ? (fs::FS&)LittleFS : (fs::FS&)SD_MMC;
-    if (_sendMaskedOrReply(req, rfs, path.c_str(), path.c_str(), "text/plain")) return;
-    File f = rfs.open(path.c_str(), FILE_READ);
+    FileTarget t;
+    if (!_fileTargetOrReply(req, path, /*listing=*/false, t)) return;
+    if (_sendMaskedOrReply(req, *t.fs, t.path.c_str(), t.path.c_str(), "text/plain")) return;
+    File f = t.fs->open(t.path.c_str(), FILE_READ);
     if (!f || f.isDirectory()) { req->send(404, "text/plain", "not found"); return; }
     // Streamed whole, never clipped. The response owns f and closes it.
-    req->send(f, path, "text/plain");
+    req->send(f, t.path, "text/plain");
   });
 
   // ── DELETE /api/file?path=...&source=sd|littlefs|scripts - delete file (auth)
@@ -1283,15 +1422,14 @@ void HttpServer::setupRoutes() {
     if (!req->hasParam("path")) { req->send(400, "application/json", "{\"error\":\"missing path\"}"); return; }
     String path = req->getParam("path")->value();
     if (!_pathSafe(path)) { req->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid path\"}"); return; }
-    String src = req->hasParam("source") ? req->getParam("source")->value() : "sd";
-    bool useLFS     = (src == "littlefs");
-    bool useScripts = (src == "scripts");
-    if (useScripts) path = "/scripts" + path;
-    if (useLFS && rmPathProtected(path.c_str())) {
+    FileTarget t;
+    if (!_fileTargetOrReply(req, path, /*listing=*/false, t)) return;
+    // Keyed on the filesystem the path resolved to, not on source=.
+    if (t.fs == &LittleFS && rmPathProtected(t.path.c_str())) {
       req->send(403, "application/json", "{\"ok\":false,\"error\":\"config.json and ca.crt are protected, use fs.rm\"}");
       return;
     }
-    bool ok = (useLFS || useScripts) ? LittleFS.remove(path.c_str()) : SD_MMC.remove(path.c_str());
+    bool ok = t.fs->remove(t.path.c_str());
     req->send(200, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"delete failed\"}");
   });
 
@@ -1320,21 +1458,19 @@ void HttpServer::setupRoutes() {
       req->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid path\"}");
       return;
     }
-    String src     = req->hasParam("source") ? req->getParam("source")->value() : "sd";
-    bool   useLFS     = (src == "littlefs");
-    bool   useScripts = (src == "scripts");
-    if (useScripts) path = "/scripts" + path;
+    FileTarget t;
+    if (!_fileTargetOrReply(req, path, /*listing=*/false, t)) return;
     // The config file never takes an in-place write. Live config is untouched.
-    if (useLFS && configPathIsLive(path.c_str())) {
+    if (t.fs == &LittleFS && configPathIsLive(t.path.c_str())) {
       _configWriteOrReply(req, body, /*restart=*/false, /*fileRoute=*/true);
       return;
     }
     // Content-Length 0 is a legitimate empty file (editor cleared and saved).
     // The declared length, not strlen, so a NUL in the body is written too.
     size_t written = 0;
-    if (!_fileWriteAtomic(useLFS || useScripts, path.c_str(), body, req->contentLength(), &written)) {
-      req->send(200, "application/json", (useLFS || useScripts) ? "{\"ok\":false,\"error\":\"LittleFS write failed\"}"
-                                                                 : "{\"ok\":false,\"error\":\"SD write failed\"}");
+    if (!_fileWriteAtomic(*t.fs, t.path.c_str(), body, req->contentLength(), &written)) {
+      req->send(200, "application/json", t.fs == &LittleFS ? "{\"ok\":false,\"error\":\"LittleFS write failed\"}"
+                                                           : "{\"ok\":false,\"error\":\"SD write failed\"}");
       return;
     }
     char rmsg[64];

@@ -2,6 +2,7 @@
 // Shared logging - Serial now, MQTT later
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
+#include "psram_static.h"
 
 #include <thesada_config.h>
 #include <Arduino.h>
@@ -51,7 +52,8 @@ private:
   static const char* levelStr(LogLevel level);
   static void (*_remoteHandler)(const char* line);
 
-  static char    _ring[RING_SIZE][LOG_LINE_LEN];
+  // PSRAM. Touch it once outside _ringMux before a first use under the lock.
+  static PsramArray<char[LOG_LINE_LEN], RING_SIZE> _ring;
   static uint8_t _ringHead;
   static uint8_t _ringUsed;
 };

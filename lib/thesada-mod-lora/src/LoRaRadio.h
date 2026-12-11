@@ -28,12 +28,12 @@ public:
   // No SX1262 answered the reset. RadioLib's busy wait would trip the watchdog.
   static constexpr int ERR_NO_MODULE = -100;
 
-  // Set up SPI, the SX1262, and the MCU-driven RF switch. Returns the RadioLib
-  // status code (0 = RADIOLIB_ERR_NONE), or ERR_NO_MODULE. DIO1 is left NC.
+  // Set up SPI, the SX1262 (1.6 V TCXO), and the MCU-driven RF switch. freq in
+  // MHz, bw in kHz. Returns the RadioLib status (0 = RADIOLIB_ERR_NONE), or ERR_NO_MODULE.
   int  begin(uint8_t nss, uint8_t sck, uint8_t miso, uint8_t mosi,
              uint8_t nrst, uint8_t busy, uint8_t rxen, uint8_t txen,
              float freq, float bw, uint8_t sf, uint8_t cr,
-             uint8_t syncWord, int8_t power, uint16_t preamble, float tcxo);
+             uint8_t syncWord, int8_t power, uint16_t preamble);
 
   // Transmit a packet, polling TX_DONE up to timeoutMs. Returns true on TX_DONE.
   bool  transmit(const char* msg, uint32_t timeoutMs);

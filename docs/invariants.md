@@ -30,8 +30,10 @@ How enforced: `scripts/check-path-safety.sh`, run by the
 `LittleFS.open()` whose first argument is not a string literal unless
 that exact call is in the script's `ALLOWED` list with a comment naming
 the guard that makes it safe. Literal paths are safe by construction and
-ignored, which keeps the list to the 5 dynamic sites rather than all 28
-opens. Moving code does not break it; adding or changing a dynamic call
+ignored, which keeps the list to the 3 dynamic sites rather than all
+opens. A path routed through `Shell::resolveFS` opens on the resolved
+`fs::FS`, not `LittleFS`, so `lua.load` and `/api/file` carry their
+`pathSafe` check in the handler, ahead of resolution. Moving code does not break it; adding or changing a dynamic call
 does. This replaces "reviewers grep for it", which is what let
 `lua.load` ship without a check.
 
@@ -75,13 +77,36 @@ filesystems: `rename` cannot cross mounts, and stripping both prefixes
 for the source's FS turned `fs.mv /data.csv /sd/data.csv` into a rename
 of `/data.csv` onto itself that replied `Renamed`.
 
+`lua.load` routes the same way, so `lua.load /sd/x.lua` reads the card.
+HTTP `/api/file` and `/api/files` map `source=` onto a Shell path
+(`file_source_policy.h`, host-tested in `test/test_file_source`): `sd`,
+the default, goes under `/sd`, `scripts` under `/scripts`, and both
+resolve through the registry, so an SPI card is served like an SDMMC one.
+`littlefs` is LittleFS as named. An `sd` request with nothing mounted at
+`/sd` is refused, never served from LittleFS, and the protected-file and
+live-config checks key on the filesystem the path resolved to.
+`/api/info` reports `sd` and `/api/backup` writes the card through the
+same mount. `registerFS` publishes a slot before its count (release, and
+acquire in `resolveFS` / `stripPrefix`), since the HTTP handlers resolve
+on async_tcp.
+
 How enforced: core does not depend on the SD module (one-way: SD
 module depends on core). Modules call `Shell::registerFS` in their
 own `begin()` after mount; core never imports SD-mod headers.
+`scripts/check-path-safety.sh` fails on any `SD` or `SD_MMC` token
+outside `lib/thesada-mod-sd`, aliases and `SD .open` included, comments and
+string literals aside (`scripts/check-sd-access.py`, self-tested by
+`tests/test_sd_access.py`). `source=littlefs` paths go to LittleFS as given,
+with no length cap beyond `pathSafe`.
+
+Dated 2026-12-05
 
 Source: `lib/thesada-core/src/Shell.cpp::resolveFS`, `stripPrefix`,
 `registerFS`, `cmd_mv`; `lib/thesada-mod-sd/src/SDModule.cpp::begin` (caller);
-`lib/thesada-core/src/MQTTClient.cpp::runCli` (consumer).
+`lib/thesada-core/src/MQTTClient.cpp::runCli` (consumer);
+`lib/thesada-mod-scriptengine/src/ScriptEngine.cpp` (`lua.load`);
+`lib/thesada-mod-httpserver/src/HttpServer.cpp` (`_fileTargetOrReply`);
+`lib/thesada-core/src/file_source_policy.h`; `scripts/check-path-safety.sh`.
 
 ---
 
@@ -176,8 +201,8 @@ fetch nothing. The binary check runs after the up-to-date return and before
 the fled-release gate, so it spends no fled try. Redirects keep the scheme
 (`otaRedirectAllowed`), so an `https://` fetch reaches plain http on no hop.
 
-Why: the manifest is not signed. Its only origin check is the TLS chain, and
-the binary's only check is the manifest sha256. Over plain http an on-path
+Why: a key-free image does not check a manifest signature. Its only origin
+check is the TLS chain, and the binary's only check is the manifest sha256. Over plain http an on-path
 host sets `url` and `sha256` together, so the sha256 proves nothing.
 `ota.allow_insecure` is already the opt-in for an OTA origin nothing verifies,
 and plain http is no weaker than TLS without a CA. An http binary behind a
@@ -194,14 +219,28 @@ How enforced: `otaUrlAllowed()` in `ota_verify_policy.h`, host-tested in
 `test/test_ota_verify`. Code review keeps both calls in `check()` ahead of
 `fetchManifest` and `applyUpdate`, which are private and have no other caller.
 
+Dated 2026-12-06
+
 Source: `lib/thesada-core/src/OTAUpdate.cpp::check`,
 `lib/thesada-core/src/ota_verify_policy.h` (`otaUrlAllowed`, `otaRedirectAllowed`).
 
-### Every `OTAUpdate::check()` exit emits exactly one `<prefix>/status/ota` record
+### Every `OTAUpdate::check()` exit emits exactly one `<prefix>/status/ota` result record
 
-`refused` (with `reason` = `no-transport` | `no-manifest-url` | `no-ca` |
-`insecure-url` | `heap-low` | `manifest-fetch-failed` | `fled-release`), `up-to-date`, `updating`, or
-`failed`. Operators see the result of every check without needing serial.
+The result is `refused` (with `reason` = `no-transport` | `no-manifest-url` | `no-ca` |
+`insecure-url` | `manifest-fetch-failed` | `fled-release` | a `sig-*` reason from
+`otaSigRefusal`), `up-to-date`, or
+`failed` (with `from`, `to` and `version`). Operators see the result of every check without needing serial.
+
+`updating` (with `from` and `to`) is a progress record, not a result. It goes out
+before the download, which drops the MQTT session. A good apply then reboots and
+sends nothing more, so `updating` is the last record of that check and the new
+image's version shows the outcome. A failed apply sends `updating` and then its
+one result, `failed`, which names both versions so it reads alone.
+
+A cellular handoff drops the queued readings but keeps queued `status/ota`
+records with the alerts (`mqttQueueKeepAlerts`), so a result queued in a WiFi
+outage still arrives over the modem. A check that drops MQTT under the heap gate
+(`otaCheckDropsMqtt`) queues its result the same way, and it goes out after the reconnect.
 Silent returns are a regression - any new bailout path in `check()` must
 add a matching `publishOtaRefusal` (or other state) call.
 
@@ -212,9 +251,15 @@ still delivered on reconnect. A `connected()` guard there silently drops
 exactly the diagnostic an offline operator needs.
 
 How enforced: code review checks new early-return branches in `check()`.
+`otaFailedRecord` in `ota_run_policy.h` is host-tested in `test/test_ota_run`,
+and the handoff filter (`mqttTopicIsOtaStatus`) in `test/test_mqtt_topic`.
 Bench test: drive each path via `cli/ota.check` and watch `status/ota`.
 
-Source: `lib/thesada-core/src/OTAUpdate.cpp` `check()` + `publishOtaRefusal()`.
+Dated 2026-12-06
+
+Source: `lib/thesada-core/src/OTAUpdate.cpp` `check()` + `publishOtaRefusal()`,
+`lib/thesada-core/src/ota_run_policy.h` (`otaFailedRecord`),
+`lib/thesada-core/src/mqtt_topic_policy.h` (`mqttQueueKeepAlerts`).
 
 ### OTA downloaded binary integrity verified by SHA256 streamed during download
 
@@ -227,13 +272,93 @@ compare is `otaShaMatches()` in `lib/thesada-core/src/ota_verify_policy.h`, whic
 now gates digest length before comparing; the streaming `mbedtls_sha256`
 accumulation stays in OTAUpdate.cpp and is not host-tested.
 
+### With a release key and OTA_SIG_ENFORCE compiled in, OTA installs only a signed image, on both paths
+
+`ota_sig_keys.h` holds the Ed25519 keys an image trusts. The list is empty by
+default and is replaced at build time with `-DOTA_SIG_KEYS_FILE`, never read
+from config or LittleFS. `OTAUpdate::verifySignature` runs `otaSigVerdict`
+with this build's target (the PlatformIO env, `scripts/ota_sig_target.py`)
+and libsodium's `crypto_sign_ed25519_verify_detached`.
+
+- Empty key list: `UNCHECKED`, and both paths install what they installed
+  before. The signature fields are read and ignored, `size` stays optional and
+  an upload needs no new header.
+- Key list set without `-DOTA_SIG_ENFORCE` (rollout step 2, observe):
+  `otaSigDeviceVerdict` (through `otaSigApplyMode`) turns `ACCEPTED` and `REFUSED` into `OBSERVED`. Both
+  paths run the full check, log `ota.sig_observe path=pull why=` or
+  `path=upload why=` with the reason, check the image bytes against the signed
+  image and log `why=image_mismatch` (upload: size or sha256, pull: a longer
+  image only, since a short image or a bad sha256 aborts as on a key-free
+  build), and install as on a key-free build. MQTT `info` shows `"ota_sig":"observe"`.
+- `-DOTA_SIG_ENFORCE` (rollout step 3) keeps the verdict, so the rules below
+  apply. `ota_sig_keys.h` refuses to compile it without
+  `OTA_SIG_KEYS_FILE`. MQTT `info` shows `"ota_sig":"enforce"`.
+- Key list set and enforcing: the pull path checks the manifest right after the fetch,
+  before the version compare and any download. A refusal logs
+  `ota.phase_change ... reason=sig_refused why=` and publishes `refused` with
+  a `sig-*` reason. An accepted manifest fixes the size, so `applyUpdate`
+  fails a download of any other length before the sha256 compare.
+- Key list set and enforcing: `POST /ota` checks the `X-OTA-*` headers
+  (`scripts/ota_upload.py --manifest`) at chunk 0, after auth and before the
+  `Update` claim. A refusal answers 403 with the `sig-*` reason and writes
+  nothing. An accepted upload hashes every byte with libsodium and calls
+  `Update.end` only when `otaSigImageMatches` holds for the signed size and
+  sha256, else it aborts and answers `sig-image-mismatch`.
+- No config key skips the check: not `ota.allow_insecure`, not
+  `ota.check --force` (which skips only the version compare), not a missing
+  or `none` `alg`.
+- Rescue builds turn `ENABLE_OTA_SIG` off and stay unsigned, by decision. A
+  device running rescue has no signature protection.
+- The manifest carries `target`, the PlatformIO env it was built for
+  (`scripts/generate_manifest.py`, from `PIOENV` or the `make dist` argument).
+  A signed manifest for another env is refused with `sig-target-mismatch`.
+- Dev mode (`-DOTA_SIG_DEV_MODE`) is a build option, never a config key. With
+  keys set it returns `DEV_UNSIGNED` for a manifest or upload with none of
+  `alg`, `key_id` and `sig`, which installs as on a key-free build. Anything
+  carrying one of them is checked in full. `ota_sig_keys.h` refuses to compile
+  it unless `scripts/ota_sig_target.py` set `OTA_SIG_DEV_ALLOWED`, which only an
+  env with `custom_ota_sig_dev = yes` gets: the bench envs, never `esp32-owb`,
+  `esp32-owb-rescue` or the carrier, so no release image carries it.
+  `esp32-s3-debug-rescue` inherits the option, but rescue turns
+  `ENABLE_OTA_SIG` off, so it has no effect there. It shows as
+  `ota_dev_mode` in the MQTT `info` payload and on the shell `version` command.
+
+Why: the TLS chain and the manifest sha256 prove only that the bytes came
+from whoever controls the manifest origin. The signature ties `alg`,
+`key_id`, `target`, `version`, `size` and `sha256` to a release key.
+
+Limits: a device without a key list installs its first verifying build on
+today's trust. A rollback or reflash to an older image removes the check.
+USB and serial flashing are not checked.
+
+How enforced: `test/test_ota_sig` (encoder, shared vector) and
+`test/test_ota_sig_ed25519` (real libsodium keys made in the test, accept,
+refuse per changed field, signed for another target, dev mode on and off,
+empty list unchecked, image match, daily, spare and reserve keys, observe
+against enforce per refusal) under the 95% floor on `ota_sig_policy.h`.
+`tests/test_ota_upload.py` keeps the upload header names in step with the
+device. `tests/test_manifest_sig.py` and `tests/test_dist_manifest.sh` check
+the manifest `target`. `tests/test_ota_sig_dev.py` proves the dev-mode and enforce
+compile gates fire and that only the bench envs allow dev mode.
+
+Dated 2026-12-07
+
+Source: `lib/thesada-core/src/ota_sig_policy.h`, `lib/thesada-core/src/ota_sig_keys.h`,
+`lib/thesada-core/src/OTAUpdate.cpp` (`verifySignature`, `sigDevMode`, `sigMode`, `check`,
+`fetchManifest`, `applyUpdate`), `lib/thesada-mod-httpserver/src/HttpServer.cpp`
+(`/ota` upload lambda, `_otaUploadVerify`), `scripts/ota_upload.py`,
+`scripts/ota_sig_target.py`, `scripts/generate_manifest.py`.
+
 ### OTA version compare rejects anything that is not `N.N.N`
 
 `otaIsNewer` parses both sides with a strict digit-only three-field parser
 (`otaParseVersion`). Partial (`1.2`), signed (`-1.0.0`), trailing junk
 (`1.2.3x`), empty, or overflow fields make the predicate return false.
 A malformed local no longer makes every remote look newer. `force` still
-bypasses via `otaShouldUpdate`.
+bypasses via `otaShouldUpdate`, but `otaManifestValid` refuses a manifest
+whose version holds a character outside `[0-9A-Za-z._+-]` or runs past
+`OTA_VERSION_MAX` (32) characters (`ota.manifest_invalid`), so the
+up-to-date, `updating` and failed status records stay valid JSON.
 
 How enforced: host tests in `test/test_ota_verify`. Coverage floor 95% on
 `ota_verify_policy.h`.
@@ -666,13 +791,13 @@ Source: `lib/thesada-core/src/setup_portal_policy.h`, `lib/thesada-core/src/Setu
 | Rule | Why |
 |---|---|
 | `verifyRollbackLater` returns true unless the rescue flag was set, both the clear and the commit succeeded, and the RTC restart word holds neither planned marker, in which case it returns false. A set flag is cleared either way | the Arduino core confirms a pending image when this returns false. A failed clear must keep returning true so the health gate still runs. The OTA apply and the firmware upload restart through `plannedRestart` and a slot switch restarts without a marker, so a flag a failed switch left set cannot confirm the next written image |
-| confirm on the first MQTT session this boot, WiFi or cellular, or after five minutes up, whichever comes first, unless the crash streak is already at the limit | a broker that is down, or a cellular-only unit, still has a way to keep a good image. Three crash resets refuse that confirm |
+| confirm on the first MQTT session this boot, WiFi or cellular, or after five minutes up, whichever comes first, unless the crash streak is already at the limit. When the other slot holds the image `proven_id` names (`otaHealthOtherProven`, by slot address), only the MQTT session confirms, and a pending image with no session after `OTA_BROKER_NEVER_MS` (15 min) is marked invalid and boots that slot (`otaHealthBrokerNeverDue`, logs `ota.state_change from=pending to=previous reason=broker_never`). With no bootable other slot it stays pending | a broker that is down, or a cellular-only unit, still has a way to keep a good image when no proven image is behind it. With one behind it, a broker outage over 15 min after an install rolls back to that image, which is known to reach the broker. Three crash resets refuse that confirm |
 | at the crash limit, `setup` switches image before the serial wait and before MQTT can confirm. The other slot is a target only when otadata reads it `ESP_OTA_IMG_VALID`, `left_id` does not name it, and the image in it passes `esp_image_verify`. A pending image is marked invalid only when the other slot is a target; otherwise the pending image is confirmed so the bootloader cannot boot that slot. A valid image with a target zeroes the streak, sets the rescue flag to 2, sets that slot, records its release as fled and restarts; when setting the slot fails it clears the flag again. An undefined or unknown running state does not switch | one software reset stays under the limit, so the first boot of a new image can still confirm. A later crash loop is already valid, and the bootloader will not roll that back. `esp_ota_set_boot_partition` writes the chosen slot as new, so the next boot confirms it in `initArduino` only after the rescue flag is cleared. A failed clear leaves the image pending. An interrupted download leaves the other slot `VALID` in otadata with the new image's descriptor already readable, so state and descriptor alone pick a slot that cannot boot, and the flag was set before the switch failed. The image identity, not the streak, stops a later return. An undefined image is a USB flash: `boot_app0.bin` also leaves the other slot a seq-0 otadata entry, which reads undefined, so an undefined slot is never a target |
 | an unread crash streak refuses confirm and does not switch slots | a missing counter must not look like a healthy zero |
-| power-on and deep sleep clear the streak; a slot switch, a healthy confirm, and a valid image one hour up write it back to zero. Panic, watchdog, and unmarked software resets count. On a confirmed image, one that otadata reads valid or undefined, an operator restart holds, and an MQTT budget reboot holds only when the image is proven on the broker. On a pending image either one is the restart into an installed update and starts a new streak of one, and on an image whose state is unread both count. Brownout, external, SDIO, and unknown hold | the counter must survive a brownout. Three crash resets reach the limit when no boot between them stays up an hour. Config saves and other operator restarts on a confirmed image do not count, and neither do broker-outage reboots on an image that has connected before, or a long outage would boot the old image. A new image is confirmed at five minutes, long before its first budget reboot after `mqtt.reboot_after_fails` failed connects, so a confirmed image that never reached the broker must count those reboots: with the default `mqtt.max_exhaust_reboots` of 3 the third one reaches the limit, and a valid image switches slots under the rule above. An undefined USB image does not switch; after the healthy hour it is marked valid, below. A budget below 3 stops rebooting first, and that image stays. A pending image counts every other reset. Its install restart starts at one because the streak before it is the installer's: a crash-looping image with no rollback target that installs a fix would hand it a streak at the limit, and the guard would roll the fix back at its first boot. One OTA reboot still stays under the limit. An image of 26.10.2 or older restarts into an update without a marker, so its install still hands the streak over. A switch that left the streak at the limit would make the next update roll back at once. The pending path with no safe other slot still confirms if that write fails, because leaving the image pending boots the slot just refused |
+| power-on and deep sleep clear the streak; a slot switch, a healthy confirm, and a valid image one hour up write it back to zero. Panic, watchdog, and unmarked software resets count. On a confirmed image, one that otadata reads valid or undefined, an operator restart holds, and an MQTT budget reboot holds only when the image is proven on the broker. On a pending image either one is the restart into an installed update and starts a new streak of one, and on an image whose state is unread both count. Brownout, external, SDIO, and unknown hold | the counter must survive a brownout. Three crash resets reach the limit when no boot between them stays up an hour. Config saves and other operator restarts on a confirmed image do not count, and neither do broker-outage reboots on an image that has connected before, or a long outage would boot the old image. A new image with no proven other slot is confirmed at five minutes, long before its first budget reboot after `mqtt.reboot_after_fails` failed connects, so a confirmed image that never reached the broker must count those reboots: with the default `mqtt.max_exhaust_reboots` of 3 the third one reaches the limit, and a valid image switches slots under the rule above. An undefined USB image does not switch; after the healthy hour it is marked valid, below. A budget below 3 stops rebooting first, and that image stays. A pending image counts every other reset. Its install restart starts at one because the streak before it is the installer's: a crash-looping image with no rollback target that installs a fix would hand it a streak at the limit, and the guard would roll the fix back at its first boot. One OTA reboot still stays under the limit. An image of 26.10.2 or older restarts into an update without a marker, so its install still hands the streak over. A switch that left the streak at the limit would make the next update roll back at once. The pending path with no safe other slot still confirms if that write fails, because leaving the image pending boots the slot just refused |
 | `confirmIfHealthy` runs on every main-loop turn, and `loop` calls it before the enabled and transport returns | `loop` itself is skipped when OTA is disabled or no transport is up, and that unit must still confirm or stay pending |
-| with deep sleep on, `SleepManager::loop` runs `confirmIfHealthy` first (`sleepHeldForOtaNow`), and so does the UPS mode `SleepManager::sleepNow`, which returns false and is tried again next loop. Neither sleeps while `OTAUpdate::awaitingConfirm` (pending, not yet confirmed) and uptime is under `OTA_HEALTH_MIN_MS` plus `SLEEP_OTA_GRACE_MS` (30 s), logging `sleep.state_change from=awake to=held reason=ota_pending` once. Past that it sleeps and logs `sleep.ota_unconfirmed action=sleep result=rollback_at_wake` | a wake runs the bootloader, which aborts an image still pending, so a unit with `sleep.wake_s` under five minutes and no broker rolled back every good build and pulled it again. The health gate is unchanged: the hold only lets it run. A long OTA check or other loop work can pass the gate after the main loop's confirm try, so sleep tries again before it reads the state. The hold ends, so an image that will not confirm (streak at the limit, unread streak) does not keep a battery unit awake |
-| `OTAUpdate::plannedRestart` and `OTAUpdate::brokerRestart` set an `RTC_NOINIT` word to their own magic value and restart; `recordBootStreak` reads and clears it on every boot. It holds only a software reset that carries a marker on an image whose state reads `ESP_OTA_IMG_VALID` or `ESP_OTA_IMG_UNDEFINED`, and for the broker marker only when that image is proven. On an image that reads `ESP_OTA_IMG_PENDING_VERIFY` a software reset with either marker starts the streak at one and logs `ota.crash_streak_restarted reason=install previous= streak=` | a power-on clears the streak whatever the word holds, and clears the word. Any other value reads as unplanned, and a marker read once cannot excuse a later unplanned reset. An unreadable image state counts. `plannedRestart`: shell `restart`, `fs.format`, `identity.reset`, the web restart, config save, and firmware upload, `Node.restart()`, the cert reboot, and the OTA apply. `brokerRestart`: both MQTT budget reboots. The heap watchdog and both slot switches restart without a marker and count; the switches clear the streak first |
+| with deep sleep on, `SleepManager::loop` runs `confirmIfHealthy` first (`sleepHeldForOtaNow`), and so does the UPS mode `SleepManager::sleepNow`, which returns false and is tried again next loop. Neither sleeps while `OTAUpdate::awaitingConfirm` (pending, not yet confirmed) and uptime is under `OTAUpdate::confirmGateMs` (5 min, 15 min with a proven other slot) plus `SLEEP_OTA_GRACE_MS` (30 s), logging `sleep.state_change from=awake to=held reason=ota_pending` once. Past that it sleeps and logs `sleep.ota_unconfirmed action=sleep result=rollback_at_wake` | a wake runs the bootloader, which aborts an image still pending, so a unit with `sleep.wake_s` under five minutes and no broker rolled back every good build and pulled it again. The health gate is unchanged: the hold only lets it run. A long OTA check or other loop work can pass the gate after the main loop's confirm try, so sleep tries again before it reads the state. The hold ends, so an image that will not confirm (streak at the limit, unread streak) does not keep a battery unit awake |
+| `OTAUpdate::plannedRestart` and `OTAUpdate::brokerRestart` set an `RTC_NOINIT` word to their own magic value and restart; `recordBootStreak` reads and clears it on every boot. It holds only a software reset that carries a marker on an image whose state reads `ESP_OTA_IMG_VALID` or `ESP_OTA_IMG_UNDEFINED`, and for the broker marker only when that image is proven. On an image that reads `ESP_OTA_IMG_PENDING_VERIFY` a software reset with either marker starts the streak at one and logs `ota.crash_streak_restarted reason=install previous= streak=` | a power-on clears the streak whatever the word holds, and clears the word. Any other value reads as unplanned, and a marker read once cannot excuse a later unplanned reset. An unreadable image state counts. `plannedRestart`: shell `restart`, `fs.format`, `identity.reset`, the web restart, config save, and firmware upload, `Node.restart()`, the cert reboot, the TLS heal restart (`scheduleReboot("tls_heal")`), and the OTA apply. `brokerRestart`: both MQTT budget reboots. The heap watchdog and both slot switches restart without a marker and count; the switches clear the streak first |
 | an image is proven on the broker when NVS `boot` key `proven_id` holds its id: the running slot address, then the app ELF sha256 from its app descriptor. `confirmIfHealthy` writes it on its first call after the boot's first MQTT session, WiFi or cellular, unless that boot already read a match. A boot tries the write at most once; after a failed write the next boot tries again | the record names one slot and one build, so a new build, or the same build in the other slot, starts unproven. A proven image writes nothing on later boots. An unreadable descriptor or an all-zero hash never matches, so that image counts its budget reboots. One record is kept, for the last image to connect; any other image reads unproven until it connects |
 | the slot a switch came from is recorded in NVS `boot` key `left_id` by the image the switch booted: on a boot that finds the rescue flag on a pending image, `recordBootStreak` writes the other slot's address and app ELF sha256, the same id as `proven_id`. A flag of 2 always records; a flag of 1, from the older guard, records only when the two images' descriptor version, date and time differ. Every boot first removes a `left_id` that names its own slot. The other slot is not booted while its id matches the record. No `left_id`, one of any other length, or a candidate with an all-zero hash is no match. An unreadable candidate descriptor, an NVS that will not open, or a running image whose own id cannot be built refuses the switch. `left_ver`, `left_date` and `left_time` are never read, written or removed | the record stops the second switch of a ping-pong, where both images crash-loop and the left slot is not booted in between, and nothing else. A boot of the recorded slot means that slot was rewritten or the bootloader fell back to it, so the image there is not the one left even when it is the same build; a record that outlived a reinstall refused that build as a rollback target and kept a broken update. Writing it on arrival means a failed switch leaves no record. The descriptor's version, date and time come from the prebuilt IDF (`esp-idf: v4.4.7 38eeba213a`, `Mar  5 2024`, `12:12:53` on espressif32 6.13.0) and match every build on one platform, so matching on them refused every candidate, and a unit that holds only them has no record. The older guard refuses any image with its own strings, which bounds a same-platform pair, and recording its arrival there would also name an image that only installed this one after a failed switch of its own. Across platforms the strings differ and only this record bounds the pair. With every write landing, two images of this guard switch once and an old and a new image at most three times. A failed record write costs one more switch, after which the other image records this one. An image from 26.10.2 or older applies an update without a restart marker, so a flag its failed switch left still confirms the build it installs without the health gate, and across platforms that build records it as left |
 | once `esp_ota_set_boot_partition` has set the switch target, a valid image writes NVS `boot` key `fled_age` as a fresh day, then `fled_ver` as its own `FIRMWARE_VERSION`, zeroes the RTC unsaved pair and restarts, whether or not the writes land. `check` passes a manifest whose version passes the version gate and equals `fled_ver` as N.N.N to `otaFledAction`. Under 24 h of skip age it logs `ota.phase_change from=fetch_manifest to=idle reason=fled_release version= age_s=` and publishes `refused` with `fled-release`. At 24 h it saves before the download, logs `ota.fled_release_retry version= try=` and installs; when that save fails it logs `ota.phase_change from=fetch_manifest to=idle reason=fled_try_unsaved version=`, publishes `refused` with `fled-release`, does not download, and puts back the age and tries that save overwrote in RAM, so the next check of that boot gets the same try: the first try leaves the day expired, the second (`OTA_FLED_TRIES`) restarts it at 0. `ota.check --force` installs at any age without spending a try and logs `ota.force_reflash version=fled`. The age is uptime: within a boot from `millis`, across a software reset or deep sleep from an `RTC_NOINIT` pair (unsaved seconds and their complement, taken once a boot and zeroed, capped at 20 min; power-on noise reads 0), and on the first save of a boot raised by the gap between two SNTP-synced clock readings by at most 1 h. It is saved as one u64 (age, tries, synced epoch or 0) at the first refusing check of a boot, then at most every 10 min (`OTA_FLED_SAVE_S`) from such checks and from `confirmIfHealthy`, only while the record names another build than the running one and the saved age is under 24 h; a failed save logs `ota.fled_age_unsaved reason=nvs_write` and waits for the next 10 min. A missing, unreadable or unparseable record refuses nothing, and a missing `fled_age` reads as a fresh day. Once `applyUpdate` has set the boot slot, `check` writes the manifest version the same way, as a fresh day, unless the record already names it as N.N.N or the version does not parse, logs `ota.install_recorded version=` or `ota.install_unrecorded reason=nvs_write`, and restarts. An image that otadata reads valid or undefined removes a `fled_ver` that names its own `FIRMWARE_VERSION` at the first `confirmIfHealthy` that reads its state, and a pending image right after its confirm, logging `ota.install_record_cleared version=` or `ota.install_record_kept reason=nvs_write`. Only the next switch or install replaces the record | the image a switch boots is usually the older one, so the manifest still offers the fled build as newer and the first check after the switch pulled it back. Each cycle cost a download of about 1.7 MB and a slot rewrite, then a confirm, a crash loop inside the hour and another switch: in the host model 111 downloads in 7 days, against 6 with the day. A skip with no end also held a unit on the older image after that image began to crash-loop on its own, since `left_id` names the fled slot and the skip refused the build; after the day the build installs again, in the model 24.1 h after the switch (24.4 h without NTP). An image of 26.11.1 or older inherits a crash-looping installer's streak, so its guard rolls the first try back at its first boot and the second one runs. A fled build that now crashes before it confirms keeps the record its try left, so it too costs at most two downloads a day. A try whose save was lost reads as unspent after the install reboots, so downloading it anyway would let every boot install the build again. `saveFled` moves RAM on even when the write fails, which would spend a try nothing installed: a failed first save left one install, a failed second one a fresh day with none. The age put back is the one this check computed, held at 24 h by `otaFledAdvance`, and `otaFledAges` does not age a record at 24 h, so `ageFledRelease` writes nothing after the refusal. `check` decides on the version alone and compares the sha256 only after a download, and a release publishes one binary per version, so the version names the release; a dev build that carries a release's version refuses that release too. A unit may have no synced clock (cellular-only, or SNTP blocked), so uptime is the base and the clock only adds time the unit was off. Reading it only across a reset means an NTP step or a set clock inside a boot moves nothing, a clock behind the last save adds nothing so the day still ends, and one ahead ends it at most 1 h early per reset. Without a synced clock a power-on loses the uptime since the last save, under 10 min, and the time off, and a boot that ends before its first 10 min save adds only the seconds before its first refusing check: in the host model, with that check 15 s after power-on, a unit power-cycled every 50 min ends the day 29.7 h after the switch and one power-cycled every 5 min 19.9 days after it. Saving more often would shorten the 5 min case only by spending more than one write per 10 min awake. Deep sleep counts awake time only, so at 30 s awake and 300 s asleep the day takes about 11 days. Saves stop once the day is spent and on the fled build itself, so a day of skip age costs at most one write a boot plus 144, one per 10 min awake, each a 32-byte NVS entry, and a check triggered over MQTT or the shell again and again writes nothing more. Written after the target is set, a failed switch leaves no record, and a lost write costs one more cycle before the next switch writes it. A power-on proves nothing about a build that crashed three times without one between, so it does not end the day. The image that runs the check holds the refusal, so an image without it (26.10.2 and older) that a switch boots still pulls the fled build until the manifest changes. A pending build that resets before it confirms is aborted by the bootloader, or rolled back by the guard, and the image that comes back is the one whose check installed it, so without the install record it pulled the build again at every check: in the host model 133 downloads in 200 steps. The record makes that one download, then at most two a day like a fled try. Written after the boot slot is set, a failed download leaves no record. A record that already names the build is kept so a fled try keeps its count. A record naming the running build refuses nothing while that build runs, but after a USB flash or upload of another build it would refuse it for a day, so the confirmed image drops it. The install record replaces the one before it, so a fled build that the manifest offers again after another install is not skipped. A power cut or restart before the confirm also aborts the build, and that costs a day. An image of 26.11.1 or older writes no install record, so a build it installs is pulled again after an abort |
@@ -680,7 +805,7 @@ Source: `lib/thesada-core/src/setup_portal_policy.h`, `lib/thesada-core/src/Setu
 
 This is not the MQTT config rollback. That one restores a broker config that never connected. This one confirms the firmware image.
 
-Dated 2026-11-19
+Dated 2026-12-09 (a pending image with a proven other slot confirms only on MQTT and rolls back after 15 min without it. Prior: 2026-11-19)
 
 Source: `lib/thesada-core/src/ota_health_policy.h`, `lib/thesada-core/src/OTAUpdate.cpp`,
 `lib/thesada-core/src/SleepManager.cpp::loop` and `::sleepNow`, `lib/thesada-core/src/sleep_policy.h::sleepHeldForOta`,
@@ -1465,9 +1590,12 @@ multipart chunk BEFORE the onRequest handler runs, so an auth check in
 onRequest alone fires only after the attacker's image is already
 staged and the boot partition switched. The upload callback therefore
 checks `_checkAuth` itself at chunk 0 and records the verdict in
-`req->_tempObject` (heap marker, freed by the request destructor;
-NULL = unauthorized); no chunk touches `Update.begin/write/end` without
-it. The rule is about callback ordering rather than one server: any
+`req->_tempObject`. That is an `OtaUpload` whose first byte is the marker,
+freed by the request destructor, and NULL means unauthorized. No chunk touches
+`Update.begin/write/end` without it. A second multipart file part starts at
+index 0 again and is dropped, it allocates nothing. With a release key and `OTA_SIG_ENFORCE` compiled in, the
+signature check runs next and a refusal (`OTA_MARK_SIG`) drops every chunk
+before the claim, see the signed OTA entry above. The rule is about callback ordering rather than one server: any
 upload API that streams chunks before a completion handler runs must
 authenticate at the first chunk, not at the end.
 
@@ -1494,7 +1622,7 @@ first byte reaches `Update`, not in a completion handler, and claims
 releases, first check base, reinit keeps the schedule) under the 95% floor
 on `ota_run_policy.h`.
 
-Dated 2026-11-29
+Dated 2026-12-07
 
 Source: `lib/thesada-mod-httpserver/src/HttpServer.cpp` (`/ota` upload
 lambda), `lib/thesada-core/src/OTAUpdate.cpp` (`applyUpdate`, `begin`,
@@ -1681,9 +1809,10 @@ Source: `lib/thesada-core/src/login_rate_policy.h`,
 
 ### The Telegram relay publishes the app's alert JSON, inside the 256 B slot
 
-`TelegramModule::send` publishes `{"severity":"warn","code":..,"message":..}`
-on `EventBus("alert")`, `code` from the caller (`Telegram.broadcast(msg, code)`)
-or `telegram`, cut to 32 bytes on a UTF-8 boundary (`alertUtf8Cut`). The app
+`TelegramModule::send` publishes `{"severity":..,"code":..,"message":..}`
+on `EventBus("alert")`, `code` from the caller (`Telegram.broadcast(msg, code, severity)`)
+or `telegram`, cut to 32 bytes on a UTF-8 boundary (`alertUtf8Cut`). `severity`
+is `info`, `warn` or `crit` (`alertSeverity`), anything else or none is `warn`. The app
 drops any alert without a valid severity, so the old `{"value":..}` shape never
 arrived. `alertScrubControls` turns control bytes into spaces, since ArduinoJson
 writes unnamed ones raw, and `alertMessageFit` counts characters as ArduinoJson
@@ -1697,14 +1826,96 @@ app alert over a chat problem. The chat and webhook sends queue (four deep,
 `reason=queue_full` past that, a message past 511 bytes cut on a UTF-8 boundary
 and logged) and `TelegramModule::loop()` delivers one per pass, so no TLS
 handshake runs inside the Lua, shell, MQTT or timer chain that asked for it.
-Chat delivery is best effort, every skip logs `telegram.send_skipped`. The rules
-example publishes the alert JSON itself when the `Telegram` global is nil.
+Chat delivery is best effort, every skipped chat logs `telegram.send_skipped`,
+an item with no chats shows in `telegram.item_done` only, and each item's
+result goes to `status/telegram` (next entry). The rules example publishes the
+alert JSON itself when the `Telegram` global is nil.
 
 How enforced: `alert_payload_policy.h`, host-tested in `test/test_alert_payload`
 under a 95% floor.
 
+Dated 2026-12-09
+
 Source: `lib/thesada-core/src/alert_payload_policy.h`,
 `lib/thesada-mod-telegram/src/TelegramModule.cpp`.
+
+### A Telegram send yields the MQTT TLS session and reports its outcome
+
+mbedTLS allocates from internal heap only (`CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC`
+in the libs), and the handshake to api.telegram.org, whose chain carries
+RSA-4096 intermediates since 2026-11-12, takes about 58 KB of it at its low
+point. Beside the MQTT session, at the free heap a production owb has (about
+63 KB), it failed with `-0x7F00` (`MBEDTLS_ERR_SSL_ALLOC_FAILED`).
+`TelegramModule::loop()` calls `MQTTClient::yieldTlsHeap("telegram",
+TELEGRAM_POST_BOUND_MS)` around one queue item, all chats and the webhook
+included, pins the hold, and releases it after the last queued item, so a
+burst costs one drop and MQTT reconnects at once with the full retained set
+(`telegramKeepHold`). One POST can take up to
+`TELEGRAM_POST_BOUND_MS` (28 s), so a dead webhook host or a stalled chat keeps
+MQTT down that long per POST. It yields only when a TLS POST will run: WiFi up
+and a bot token with at least one chat, or an `https://` webhook URL
+(`telegramWantsYield`). A send on cellular skips anyway, and
+dropping the modem session for it would cost a reconnect. The yield drops the
+MQTT session when it is up and the largest free block is under 40000 B, which
+holds on every ESP32-S3 board today (largest block about 32 KB), unless mbedTLS
+allocates from PSRAM and PSRAM has a 40000 B block (see the PSRAM entry). The drop is a
+DISCONNECT, so the broker sends no will, and it logs `mqtt.state_change ...
+reason=drop by=telegram`. During the item the loop task is busy, so nothing
+else publishes. The app alert is published before the yield. On a connected
+session it goes out ahead of the DISCONNECT. Queued, or held by
+`mqtt.send_interval_s`, it goes out after the reconnect.
+
+While another owner's TLS session holds a pin (the enroll job, a `net.http`
+task), a queued item or `telegram.test` waits, up to `TLS_PIN_WAIT_MS` (60 s),
+and logs `telegram.wait_tls_pin` (`tlsPinWaitStep`). Past that it runs and logs
+`telegram.wait_tls_pin_expired`. `releaseTlsHeap` resets the MQTT reconnect
+backoff only after a yield that dropped the session, so alerts during a broker
+outage do not shorten the backoff. A deep-sleep node holds sleep while a
+planned drop has not reconnected, up to `MQTT_REJOIN_HOLD_MS` (120 s,
+`MQTTClient::rejoinOwed`), because the DISCONNECT left `<prefix>/status`
+retained as `online` with no will, and only a live session can publish
+`sleeping` over it.
+
+Each queue item ends in a `TelegramOutcome` (`telegram_send_policy.h`): sent,
+failed and skipped counts, the status, `tls_err` and the reason. `status` is
+the last failed POST's code, 200 when every chat got the message, else 0.
+`tls_err` comes only from a failed connect (`TG_POST_CONNECT`). The client's
+last error is cleared before each connect, so `-1` is a failed TCP connect or
+a handshake past `TELEGRAM_HANDSHAKE_S` (8 s), a negative mbedTLS code is the
+handshake, and 0 means connect failed at DNS. A reply that is not HTTP is
+`-3` with reason `http`. No status line before the deadline, or a closed
+peer, is `-2` with reason `no_reply`. `loop()` logs the item as
+`telegram.item_done`, keeps it in RAM with the uptime at its end, and
+publishes it retained on `<prefix>/status/telegram` once MQTT is connected. It
+stays pending until the MQTT client takes the write (QoS 0, no broker ack).
+While the Telegram module is enabled, every session lists the topic in
+`info/retained_topics` (`MQTTClient::listEverySession`), so a decommission
+sweep clears it even when it is from before the last restart. `telegramLatch` raises a crit `telegram_failed` alert
+on `EventBus("alert")` on the first failed item after boot or after an ok one,
+once per break, so a dead Telegram does not raise one per alert. An item with
+no chats configured is neither and leaves the latch as it is. A skip that left
+a chat without the message counts as failed, `heap_low` included. The webhook
+result is logged only and is not part of the outcome. There is no retry.
+`telegram.test [--no-yield]` runs one `getMe` on the same client and POST
+path, sends no message, and `telegram.last` prints its status, `tls_err` and
+heap numbers.
+
+How enforced: `telegram_send_policy.h`, host-tested in
+`test/test_telegram_send_policy` under a 95% floor, the latch over a no-chats
+item, the status in both chat orders and a TLS code kept past a later HTTP
+failure included. `test_http_fetch` covers `tlsPinWaitStep` and `mqttRejoinOwed`.
+`test_boot_wait_policy` keeps `TELEGRAM_POST_BOUND_MS` over every wait
+`boundedPost` takes. Bench on owb-debug: `telegram.test --no-yield` at 64.7 KB
+free gave `tls_err=-32512`, the yield path gave HTTP 200.
+
+Dated 2026-12-09
+
+Source: `lib/thesada-core/src/telegram_send_policy.h`,
+`lib/thesada-mod-telegram/src/TelegramModule.cpp`,
+`lib/thesada-core/src/http_fetch_policy.h`,
+`lib/thesada-core/src/MQTTClient.cpp`,
+`lib/thesada-core/src/SleepManager.cpp`,
+`lib/thesada-core/src/boot_wait_policy.h`.
 
 ---
 
@@ -1762,7 +1973,9 @@ string it still uses after the pump and never keeps the pointer across it
 the default `OSC`. Socket-failure
 recovery never runs inside a socket call: its waits pump, and the caller
 of the socket call may hold config pointers. It is always queued for the
-loop's next probe.
+loop's next probe. A queued step skips the probe period (`cellProbeDue`): a
+probe that found the bus busy retries 5 s later with a 1 s guard wait, so
+neither the step nor the loop waits a minute.
 
 How enforced: every loop in core / cellular modules that can hold the
 task for more than ~1 s adds the pump call, whatever its per-iteration
@@ -1779,7 +1992,8 @@ Dated 2026-12-05
 Source: `lib/thesada-core/src/Shell.cpp::pumpConsole` and call sites
 in `Watchdog.cpp` (every `waitStep`), `OTAUpdate.cpp`, `Cellular.cpp`
 (`waitChunked`, `httpsGet`), `main.cpp`. Helpers in `cell_at_policy.h`
-(`cellWaitFinal`) and `http_fetch_policy.h` (`httpLoopService`).
+(`cellWaitFinal`), `http_fetch_policy.h` (`httpLoopService`) and
+`cell_recover_policy.h` (`cellProbeDue`).
 
 ### The SD log pick is one root listing, never a 999-name probe
 
@@ -1820,7 +2034,7 @@ still reboot.
 | NTP wait after connect | one 200 ms poll | 15 s |
 | MQTT connect (`MQTTClient::connect`) | dial: TCP 10 s + TLS 10 s, after a fed DNS resolve; then CONNECT write 10 s + CONNACK 5 s | one attempt per retry interval |
 | OTA GET hop (`otaHttpGetWiFiHop`) | TCP 10 s + TLS 10 s + headers 5 s idle per line (a trickling origin can outlast it; the TWDT then reboots), after a fed DNS resolve | 5 same-scheme redirects; body loop fed per read, 5 min cap |
-| Telegram and webhook POST (`TelegramModule::sendTo`, `broadcast`) | TCP 5 s + TLS 10 s + write 5 s + status line 5 s (a hard deadline, not an inactivity timer), after a fed DNS resolve; a failed resolve skips the send | one POST per chat and one webhook, fed after each |
+| Telegram and webhook POST (`TelegramModule::sendTo`, `broadcast`) | TCP 5 s + TLS 8 s unfed, then each of two writes 5 s and the status line 5 s (a hard deadline, not an inactivity timer) fed, 28 s in all (`TELEGRAM_POST_BOUND_MS`), after a fed DNS resolve. A failed resolve skips the send | one POST per chat and one webhook, fed after each |
 | Module begins (`ModuleRegistry::beginAll`) | one module's `begin()`, fed before the first and after each, never inside one | the modules' own caps |
 | Any call from C into Lua (`luaBudgetedCall`): `main.lua` / `rules.lua`, EventBus, MQTT and `Node.setTimeout` callbacks, `lua.exec`, `lua.load` | 1000 VM instructions | 10 s of script time per outermost call, shared by the calls nested in it, then `script.budget_exceeded` aborts it. Time `Telegram.send`, `Telegram.broadcast` and `MQTT.publish` spend blocked is given back, at most 60 s per outermost call, so wall time can pass 10 s by those fed sends |
 
@@ -1879,6 +2093,8 @@ redirects, and the Telegram cap.
 Not covered: other C bindings that block inside a boot script carry only
 their own timeouts; module `begin()` calls not listed above carry their own
 caps (Cellular feeds, the SD pick is one listing).
+
+Dated 2026-12-09
 
 Source: `lib/thesada-core/src/Watchdog.cpp`, `boot_wait_policy.h`,
 `WiFiManager.cpp::scanAndConnect`, `tryConnect`;
@@ -2175,7 +2391,9 @@ under way (`tlsHeapYieldDue`), it drops the session
 (`tlsHoldActive`) for the caller's ceiling. With MQTT down it holds the
 reconnect without a drop (`drop=0`, `tlsHeapYieldPlan`), so no session starts
 beside the caller's. The caller ends the hold when its fetch is done
-(`releaseTlsHeap`), and `loop()` reconnects at once. A held `net.http` also
+(`releaseTlsHeap`). After a `drop=1` yield `loop()` reconnects at once, after a
+`drop=0` hold the reconnect keeps its backoff, and a new session clears a drop
+whose owner never released. A held `net.http` also
 pins the hold (`pinTlsHold`) until its task ends, so an abandoned wait keeps
 it, and the deferred reinit in `loop()` waits for the hold too. A held enroll
 POST or status check pins it the same way, so a `net.http` release that clears
@@ -2186,13 +2404,28 @@ slow or silent server ends the task inside the 60 s job ceiling
 timeout under it. CLI replies
 of the held session queue and go out after it. A failed WiFi GET logs the
 mbedTLS error (`shell.http_done ... tls_err=`, `enroll.post_failed tls_err=`).
+With `tls.psram` on, mbedTLS allocates from PSRAM, so a second session fits
+beside MQTT's: while the largest PSRAM block is at least
+`TLS_SECOND_SESSION_MIN_ALLOC`, `tlsHeapYieldPlan` neither drops nor holds.
 `tlsHeapYieldDue`, `tlsHeapYieldPlan`, `tlsHoldActive` and `tlsReconnectHeld`
 are host-tested in `test/test_http_fetch`.
 
+`OTAUpdate::check` drops the session under the same gate before its manifest
+fetch (`otaCheckDropsMqtt`, `ota.heap_low action=mqtt_disconnect max_alloc=`),
+on every check: periodic or forced, WiFi or cellular. It holds no reconnect,
+because `MQTTClient::loop` runs on the same loop task after `check()` returns.
+Fixed 2026-12-05: until then a periodic WiFi check refused with `heap-low`, so a board
+that sits under the gate with MQTT up (owb at 31732) updated only at boot or by
+`ota.check --force`. `otaCheckDropsMqtt` is host-tested in `test/test_ota_run`.
+Bench check on owb-debug: `ota.check_interval_s` short, each periodic check
+logs the drop and `status/ota` arrives after the reconnect.
 
-Dated 2026-11-29
+
+Dated 2026-12-09
 
 Source: `lib/thesada-core/src/http_fetch_policy.h`,
+`lib/thesada-core/src/ota_run_policy.h` (`otaCheckDropsMqtt`, `test/test_ota_run`),
+`lib/thesada-core/src/OTAUpdate.cpp::check`,
 `lib/thesada-core/src/enroll_policy.h` (`enrollTaskBudgetSpent`, `test/test_enroll_policy`),
 `lib/thesada-core/src/Shell.cpp` (`httpFetchTask`, `httpFetchRunCellular`,
 `cmd_http`, `pumpConsole`, `begin`),
@@ -2202,6 +2435,80 @@ Source: `lib/thesada-core/src/http_fetch_policy.h`,
 `startCheck`, `enrollTask`, `loop`),
 `lib/thesada-mod-cellular/src/Cellular.cpp` (`httpsGet`, `httpsBusy`),
 `lib/thesada-core/src/OTAUpdate.cpp::downloadBinaryChunkedCellular`.
+
+---
+
+### mbedTLS, Lua and the large buffers allocate from PSRAM, and TLS turns that off when it fails
+
+With `tls.psram` true and PSRAM found, `setup` calls
+`mbedtls_platform_set_calloc_free(calloc, free)` right after `Config::load`,
+before any TLS. Plain `calloc` keeps blocks up to 4 KB internal
+(`CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL`), so the two 16.7 KB record buffers of
+every session go to PSRAM and the handshake's small blocks stay internal. Boot
+logs `tls.alloc mode=psram|internal reason=config|config_off|no_psram`
+(`tlsAllocMode`). A change takes effect at the next boot. Absent reads as
+true, and a value that is not a JSON bool reads as true and logs
+`tls.psram_bad_value use=true` (`tlsPsramWant`), never as off. The key is not
+a secret, so `config.get` and the dashboard show it.
+
+`TlsClient` records where each open stopped (`lastStage`: setup, dial,
+handshake, ok). After each MQTT dial that resolved, `TlsHeal::note` counts a
+setup or handshake failure only for allocator-class codes (`tlsErrorFromAlloc`:
+alloc failed, invalid MAC, GCM auth), never a timeout, a reset or a verify
+failure. A good handshake clears the count. Counts live in NVS `tls`
+(`heal_fails`, `heal_boots`). The third counted failure restarts once if all
+of them came in one boot, and turns PSRAM off when they span two boots
+(`tlsHealOnFailure`). On a pending OTA image the restart is turned off too,
+because a restart there makes the bootloader roll the image back. Turning off
+switches mbedTLS to an internal-caps calloc at once, with no restart, writes
+`tls.psram=false` through `Config::edit` and logs `tls.heal action=psram_off
+why=boots|pending saved=0|1`. Only the MQTT dial counts. Telegram, OTA and
+`net.http` failures do not.
+
+`heap` and `<prefix>/sensor/heap/*` report the internal pool and PSRAM apart
+(`main_free`, `main_max_block`, `psram_max_block`, `psram_min_free`), the
+allocator (`tls_psram`) and `alloc_fail_count`, counted by a failed-alloc hook
+in IRAM for every caller. `heap --fail-test` asks for 64 MB to show the count
+rises. `max_alloc_block` (`ESP.getMaxAllocHeap`) and `main_max_block` both read
+internal heap, the second with the 8-bit cap. The PSRAM budget is
+`psram_max_block`.
+
+Lua and the larger fixed buffers live in PSRAM too, whatever `tls.psram` says.
+`ScriptEngine::createState` makes the state with `lua_newstate(luaPsramAlloc)`:
+`heap_caps_realloc` with `MALLOC_CAP_SPIRAM`, plain `realloc` when PSRAM is
+full, the old block kept on failure. One state holds at most `LUA_MEM_CAP`
+(512 KB) wherever its blocks live (`lua_mem_policy.h`), so a script cannot
+drain internal heap when PSRAM is full. A growth past the cap fails as a Lua
+memory error, shrinks and frees always pass. The first refusal logs
+`script.mem_cap used= want=` at once, and the state's close logs
+`script.mem_cap hits= drift= cap=`, `drift` counting frees larger than the
+count (a booking bug, never expected). `lua_atpanic` logs
+`script.panic` before an unprotected error aborts. `PsramStatic` and `PsramArray`
+(`psram_static.h`) hold `Log::_ring`, the MQTT publish queue, subscription
+table and `cmd/config` buffer, the Telegram queue, `Shell::_parseBuf` and both
+cellular sockets. Each is made on first use, in PSRAM or internal when PSRAM
+has none, and never freed. A first use allocates, so it never happens inside a
+critical section or an ISR: `Log` touches its ring before `_ringMux`, and
+`CellularModule::begin` makes the sockets on the loop task, because a second
+construction would re-register them with the modem. Task stacks,
+the IRQ stack and the WiFi blob state stay internal, and `EXT_RAM_BSS_ATTR`
+expands to nothing with the prebuilt sdkconfig.
+
+How enforced: `test/test_tls_alloc` covers `tlsAllocMode`, `tlsPsramWant`,
+`tlsHealCounts` and `tlsHealOnFailure`. `test/test_lua_mem` covers the cap.
+
+Dated 2026-12-09
+
+Source: `src/main.cpp` (`setup`), `lib/thesada-core/src/tls_alloc_policy.h`,
+`lib/thesada-core/src/TlsHeal.{h,cpp}`, `lib/thesada-core/src/TlsClient.{h,cpp}`
+(`openSession`, `lastStage`), `lib/thesada-core/src/AllocStats.{h,cpp}`,
+`lib/thesada-core/src/MQTTClient.cpp` (`connect`, `yieldTlsHeap`,
+`publishHeapStats`), `lib/thesada-core/src/Shell.cpp` (`cmd_heap`),
+`lib/thesada-core/src/main_heap.h`, `lib/thesada-core/src/psram_static.h`,
+`lib/thesada-core/src/lua_mem_policy.h`,
+`lib/thesada-core/src/Log.{h,cpp}`, `lib/thesada-mod-scriptengine/src/ScriptEngine.cpp`
+(`createState`), `lib/thesada-mod-telegram/src/TelegramModule.{h,cpp}`,
+`lib/thesada-mod-cellular/src/Cellular.cpp`.
 
 ---
 
@@ -2246,7 +2553,21 @@ Source: `lib/thesada-mod-cellular/src/Cellular.cpp::tickActivation`,
 call from C into Lua is protected (`luaBudgetedCall`), so a script error never
 crashes the host firmware.
 
-Source: `lib/thesada-mod-scriptengine/src/ScriptEngine.cpp::createState`.
+Every chunk ScriptEngine loads is source text. `executeFile`, `lua.exec` and
+`lua.load` load through `lua_text_load.h` in mode `"t"`, so precompiled
+bytecode, the classic Lua sandbox escape, is refused with `attempt to load a
+binary chunk`. The fork keeps undump, so the mode is what refuses it.
+
+How enforced: `scripts/check-lua-entry.sh` (`make lint`) fails on any
+`lua_load` or `luaL_load*` call outside `lua_text_load.h`.
+`test/test_lua_stdlibs` checks on the host-built fork that the default mode
+runs a dumped chunk and the text loaders refuse it, from a chunked reader
+and from a string.
+
+Dated 2026-12-06
+
+Source: `lib/thesada-mod-scriptengine/src/ScriptEngine.cpp::createState`,
+`lib/thesada-mod-scriptengine/src/lua_text_load.h`.
 
 ### `string`, `table` and `math` are the library tables
 
@@ -2979,7 +3300,27 @@ Source: `lib/thesada-core/src/Config.cpp::writeFile`, `::writeRaw`, `::commit`,
 
 Dashboard XSS path uses `_escEl.textContent = s; return _escEl.innerHTML`
 to escape any user-influenced string before it lands in HTML. Avoids
-hand-rolling escape tables.
+hand-rolling escape tables. Error text goes through `esc()` too, since it
+can carry input back.
+
+`scripts/check-dashboard-html.sh` (in `make lint`, self-tested by
+`tests/test_dashboard_html.sh`) passes an `innerHTML` assignment only when
+it is string literals alone, or a reviewed statement on its list whose
+dynamic parts go through `esc()`. It scans the `<script>` blocks and the
+inline `on*=` handlers, quoted or not, aware of strings, comments and regex
+literals. A template `${...}` is checked as code. Each assignment (`=`,
+`+=`, `||=`, `&&=`, `??=`) runs to its own `;`, the bracket that closes
+around it, or the end of its block, and a reviewed statement matches
+exactly. Tags come from Python's `html.parser`, so markup inside an HTML
+comment, an attribute value or a textarea is not a tag. Handler values are
+entity-decoded first, comments may sit before the operator, and a
+backslash escape outside a string fails. Every `innerHTML` in the file,
+entities and JS escapes decoded, must be one the scan read as code, line
+by line, so a misread comment, string, regex or handler cannot hide one.
+It reads direct assignments only: destructuring, object keys, keys built
+at runtime, `<svg><script>`, `data:` URLs, `srcdoc`, `javascript:` URLs, `outerHTML`,
+`insertAdjacentHTML`, `document.write`, the `html +=` row builders, what
+feeds an allowlisted statement, and the `esc()` definition stay with review.
 
 `GET /api/files` escapes each file name into its JSON string
 (`jsonAppendEscaped`: quote, backslash and control bytes), so a name with
@@ -2987,11 +3328,12 @@ hand-rolling escape tables.
 dashboard then escapes it again for HTML. Host-tested in
 `test/test_json_payload` (names parse back).
 
-Dated 2026-11-29
+Dated 2026-12-06
 
 Source: `lib/thesada-mod-httpserver/src/dashboard.html.h` `esc` helper,
 `lib/thesada-mod-httpserver/src/HttpServer.cpp` (`/api/files`),
-`lib/thesada-core/src/json_payload_policy.h`.
+`lib/thesada-core/src/json_payload_policy.h`,
+`scripts/check-dashboard-html.sh`, `tests/test_dashboard_html.sh`.
 
 ---
 
@@ -3323,9 +3665,21 @@ How enforced: new modules inherit optional-OFF for free (the base
 the runtime decision is observable. The test suite asserts the invariant
 (`module.status` vs `config[key].enabled`) for every module.
 
+The rule itself is `moduleGateOn` (`module_gate_policy.h`, host-tested in
+`test/test_module_gate`). Anything that advertises a module's output reads
+the same gate with the module's tier: HA discovery offers the battery
+entities only through `haBatteryDiscoveryOn`, optional-OFF like
+BatteryModule, so a config without `battery.enabled` advertises none.
+Retained battery entities an earlier build published stay at the broker
+until they are cleared there.
+
+Dated 2026-12-05
+
 Source: `lib/thesada-core/src/Module.h` (`configKey`, `coreModule`),
 `lib/thesada-core/src/ModuleRegistry.cpp::beginAll`/`loopAll`/`enabled`,
-`lib/thesada-core/src/Shell.cpp::cmd_module_status`.
+`lib/thesada-core/src/Shell.cpp::cmd_module_status`,
+`lib/thesada-core/src/module_gate_policy.h`,
+`lib/thesada-core/src/MQTTClient.cpp::publishDiscovery`.
 
 ### Core statics honour the same `<key>.enabled` gate from `main.cpp`
 
@@ -3664,6 +4018,31 @@ Source: `lib/thesada-core/src/ups_policy.h`,
 `lib/thesada-mod-powermanager/src/UpsMode.cpp`,
 `lib/thesada-mod-powermanager/src/PowerManager.cpp`,
 `lib/thesada-core/src/SleepManager.cpp` (`loop`, `addHold`, `heldByModule`).
+
+---
+
+## LoRa radio
+
+### The SX1262 gets whole Hz rounded to nearest, and 0 for a bad value
+
+RadioLib 8 takes the SX1262 config as a `ConfigLoRa_t` in whole Hz.
+`LoRaRadio::begin` converts the config MHz frequency and kHz bandwidth
+with `lora::mhzToHz` and `lora::khzToHz`. Both multiply in double and
+round to nearest, because a float multiply turns 906.875 MHz (Meshtastic
+LongFast US) into 906875008 Hz. NaN, a value of 0 or below and a value
+past uint32 Hz all give 0, and RadioLib refuses 0, so a bad config value
+fails init instead of tuning somewhere else. The TCXO is set to 1.6 V on
+the radio's `tcxoVoltage` member before `begin`, the call no longer takes it.
+
+How enforced: `test/test_lora_units` covers the LongFast US slot, the
+config defaults, every SX126x bandwidth, the Meshtastic preset
+bandwidths and the invalid values, under a 95% floor on
+`lora_units_policy.h`. The radio init itself runs only on hardware.
+
+Dated 2026-12-06
+
+Source: `lib/thesada-core/src/lora_units_policy.h`,
+`lib/thesada-mod-lora/src/LoRaRadio.cpp` (`begin`).
 
 ---
 
