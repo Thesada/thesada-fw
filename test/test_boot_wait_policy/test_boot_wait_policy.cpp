@@ -92,6 +92,18 @@ void test_telegram_post_inside_period(void) {
   TEST_ASSERT_FALSE(2 * TELEGRAM_IO_MS + 120000UL + TELEGRAM_HTTP_TIMEOUT_MS < TASK_WDT_TIMEOUT_MS);
 }
 
+// The yield's hold spans every wait boundedPost takes: TCP connect, handshake,
+// the request write, the body write, the status line.
+void test_telegram_yield_hold_covers_post(void) {
+  const uint32_t waits[] = {TELEGRAM_IO_MS, TELEGRAM_HANDSHAKE_S * 1000UL, TELEGRAM_IO_MS,
+                            TELEGRAM_IO_MS, TELEGRAM_HTTP_TIMEOUT_MS};
+  uint32_t sum = 0;
+  for (uint32_t w : waits) sum += w;
+  TEST_ASSERT_TRUE(TELEGRAM_POST_BOUND_MS >= sum);
+  // Negative control: the first bound counted one write and fell short.
+  TEST_ASSERT_FALSE(2 * TELEGRAM_IO_MS + TELEGRAM_HANDSHAKE_S * 1000UL + TELEGRAM_HTTP_TIMEOUT_MS >= sum);
+}
+
 // A wait for the AT bus that another task holds is fed every slice. #69: the
 // 30 s probe wait sat unfed in one take and the 30 s watchdog panicked.
 void test_slices_walk_the_budget_fed(void) {
@@ -127,6 +139,7 @@ int main(int, char**) {
   RUN_TEST(test_budget_spent_rollover_safe);
   RUN_TEST(test_lua_budget_inside_period);
   RUN_TEST(test_telegram_post_inside_period);
+  RUN_TEST(test_telegram_yield_hold_covers_post);
   RUN_TEST(test_slices_walk_the_budget_fed);
   RUN_TEST(test_slice_is_zero_once_spent);
   return UNITY_END();

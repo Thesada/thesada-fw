@@ -216,11 +216,36 @@ void test_handoff_drops_all_readings_keeps_all_alerts(void) {
   TEST_ASSERT_EQUAL_UINT32(0, mqttQueueKeepAlerts(q, 0, head, tail, count));
 }
 
+// An OTA status record does not refire either, so a handoff keeps it with the alerts.
+void test_handoff_keeps_ota_status(void) {
+  QMsg q[4] = {};
+  uint8_t head = 0, tail = 0, count = 0;
+  qput(q, 4, tail, count, "n/status/ota", "failed");
+  qput(q, 4, tail, count, "n/sensor", "s1");
+  qput(q, 4, tail, count, "n/alert", "a1");
+  TEST_ASSERT_EQUAL_UINT32(1, mqttQueueKeepAlerts(q, 4, head, tail, count));
+  TEST_ASSERT_EQUAL_UINT8(2, count);
+  TEST_ASSERT_EQUAL_STRING("failed", q[0].payload);
+  TEST_ASSERT_EQUAL_STRING("a1", q[1].payload);
+}
+
+// Negative control: only the exact status/ota leaf is kept, not the heartbeat or a lookalike.
+void test_ota_status_topic_match(void) {
+  TEST_ASSERT_TRUE(mqttTopicIsOtaStatus("thesada/node/status/ota"));
+  TEST_ASSERT_FALSE(mqttTopicIsOtaStatus("thesada/node/status"));
+  TEST_ASSERT_FALSE(mqttTopicIsOtaStatus("thesada/node/status/otax"));
+  TEST_ASSERT_FALSE(mqttTopicIsOtaStatus("thesada/node/xstatus/ota"));
+  TEST_ASSERT_FALSE(mqttTopicIsOtaStatus("status/ota"));
+  TEST_ASSERT_FALSE(mqttTopicIsOtaStatus(nullptr));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_alert_topic_match);
   RUN_TEST(test_handoff_keeps_alerts_across_the_wrap);
   RUN_TEST(test_handoff_drops_all_readings_keeps_all_alerts);
+  RUN_TEST(test_handoff_keeps_ota_status);
+  RUN_TEST(test_ota_status_topic_match);
   RUN_TEST(test_long_prefix_plus_slug_is_refused_not_clipped);
   RUN_TEST(test_topic_that_fills_the_buffer_fits);
   RUN_TEST(test_refusal_clears_a_reused_buffer);

@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include "psram_static.h"
 #include <Arduino.h>
 #include <PubSubClient.h>
 #include <WiFiClient.h>
@@ -60,7 +61,7 @@ public:
   static void loop();
   static void tick();  // keepalive for long init phases and blocking shell waits
   static void publish(const char* topic, const char* payload);
-  static void publishRetained(const char* topic, const char* payload);
+  static bool publishRetained(const char* topic, const char* payload);  // true = written
   // Publish outside mqtt.send_interval_s: a CLI reply answers a request now.
   // Queued only while no session is up. out: true when the session took it.
   static bool publishNow(const char* topic, const char* payload);
@@ -146,9 +147,9 @@ public:
   // out: "wifi", "cellular" or "none" for the live session.
   static const char* transportName();
 
-  // Disconnect and free the session's TLS buffers. loop() reconnects
-  // after the normal retry interval. in: none. out: none.
-  static void dropSession();
+  // Graceful DISCONNECT, then free the session's TLS buffers. loop() reconnects
+  // after the normal retry interval. in: caller tag. out: none.
+  static void dropSession(const char* by = "caller");
 
   // Before a second TLS session: hold the reconnect up to holdMs, and drop
   // this session first when heap is short. in: caller tag, hold. out: true if held.
@@ -160,6 +161,14 @@ public:
   // Hold reconnects while a TLS session outlives its hold timer. Any task.
   static void pinTlsHold();
   static void unpinTlsHold();
+  // out: true while any owner's TLS session holds a pin.
+  static bool tlsPinned();
+  // out: true from a dropSession until the next session, at most MQTT_REJOIN_HOLD_MS.
+  static bool rejoinOwed();
+
+  // List <prefix>/<suffix> in every session's manifest, published or not, so a
+  // sweep clears it. suffix must outlive the program. out: false when full.
+  static bool listEverySession(const char* suffix);
 
   // Publish the retained-state set this device owns: availability "online",
   // HA discovery configs, /info, retained-topics manifest. connect() runs
@@ -198,6 +207,7 @@ private:
   static uint32_t _manifestDirtySinceMs;  // first dirty-set timestamp for debounce
   static bool     _retainedPublishedThisSession;  // retained set already sent this session
   static void recordRetainedTopic(const char* topic);
+  static void listSessionTopics();
   static void publishRetainedManifest();
 
 public:
@@ -206,12 +216,12 @@ public:
 
   static PubSubClient  _client;
 
-  static MQTTMessage   _queue[MQTT_QUEUE_SIZE];
+  static PsramArray<MQTTMessage, MQTT_QUEUE_SIZE> _queue;
   static uint8_t       _queueHead;
   static uint8_t       _queueTail;
   static uint8_t       _queueCount;
 
-  static MQTTSubTable  _subs;
+  static PsramStatic<MQTTSubTable> _subs;
 
   static uint32_t      _lastAttempt;
   static uint32_t      _retryInterval;

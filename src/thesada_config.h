@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
-#define FIRMWARE_VERSION "26.12.3"  // CalVer YY.0M.MICRO; bump on each release
+#define FIRMWARE_VERSION "26.12.4"  // CalVer YY.0M.MICRO, bump on each release
 
 // ── Memory tuning defaults ──────────────────────────────────────────────────
 #define LOG_RING_SIZE       50    // log replay lines for WS terminal
@@ -108,6 +108,13 @@
   #define ENABLE_IDENTITY
 #endif
 
+// ── Signed OTA ───────────────────────────────────────────────────────────────
+// Ed25519 manifest check on both OTA paths, keys in ota_sig_keys.h, empty by default.
+// Rescue builds stay unsigned by decision: the block below turns it off.
+#ifndef ENABLE_OTA_SIG
+  #define ENABLE_OTA_SIG
+#endif
+
 // OWB rescue build - minimal firmware for remote unbricking via OTA on a
 // weak link. Keeps PMU (mandatory for VBUS accept) + core (WiFi/MQTT/OTA).
 // Strips every optional module to shrink the binary so it has a fighting
@@ -125,6 +132,7 @@
   #undef ENABLE_SCRIPTENGINE
   #undef ENABLE_PWM
   #undef ENABLE_IDENTITY
+  #undef ENABLE_OTA_SIG
   // ENABLE_PMU stays - AXP2101 must be initialized or board rejects VBUS
 #endif
 
@@ -151,10 +159,8 @@
   #define HEAP_REBOOT_HOLD_MS       60000
 #endif
 
-// Heap-aware skip in TelegramModule::sendTo. MQTT carries OTA so it has
-// hard priority over Telegram. If free heap is below this floor we
-// silently drop the Telegram POST instead of contending for the same
-// TLS buffers as the MQTT client.
+// Telegram skips a send, logged as telegram.send_skipped reason=heap_low, when
+// free internal heap is below this floor after the MQTT TLS yield.
 #ifndef TELEGRAM_HEAP_FLOOR_BYTES
   #define TELEGRAM_HEAP_FLOOR_BYTES 35000
 #endif

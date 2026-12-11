@@ -7,7 +7,7 @@
 #include <string.h>
 
 void (*Log::_remoteHandler)(const char* line) = nullptr;
-char    Log::_ring[RING_SIZE][LOG_LINE_LEN] = {};
+PsramArray<char[LOG_LINE_LEN], Log::RING_SIZE> Log::_ring;
 uint8_t Log::_ringHead = 0;
 uint8_t Log::_ringUsed = 0;
 // Guards _ring/_ringHead/_ringUsed: Log::write runs on any task, the WS replay on async_tcp.
@@ -20,6 +20,7 @@ void Log::setRemoteHandler(void (*handler)(const char* line)) {
 size_t Log::ringSnapshot(char* out, size_t cap) {
   if (!out || cap == 0) return 0;
   size_t n = 0;
+  _ring.data();  // first touch allocates, never under the lock
   taskENTER_CRITICAL(&_ringMux);
   for (uint8_t i = 0; i < _ringUsed; i++) {
     const char* line = _ring[(_ringHead + RING_SIZE - _ringUsed + i) % RING_SIZE];
@@ -51,6 +52,7 @@ void Log::write(LogLevel level, const char* tag, const char* msg) {
   }
 
   const size_t len = strnlen(line, sizeof(_ring[0]) - 1);
+  _ring.data();  // first touch allocates, never under the lock
   taskENTER_CRITICAL(&_ringMux);
   memcpy(_ring[_ringHead], line, len);
   _ring[_ringHead][len] = '\0';

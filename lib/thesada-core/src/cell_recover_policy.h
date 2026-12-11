@@ -24,6 +24,15 @@ inline uint8_t cellRecoverPick(uint8_t queued) {
   return (queued & CELL_RECOVER_RECYCLE) ? CELL_RECOVER_RECYCLE : CELL_RECOVER_NONE;
 }
 
+// Retry gap for a queued step whose probe found the AT bus busy.
+static const uint32_t CELL_QUEUED_RETRY_MS = 5000;
+
+// in: last probe ms (0 = none yet), now, probe period, whether a step is queued.
+// out: true when the loop probes now. A queued step waits CELL_QUEUED_RETRY_MS.
+inline bool cellProbeDue(uint32_t lastMs, uint32_t nowMs, uint32_t periodMs, bool queued) {
+  return lastMs == 0 || nowMs - lastMs >= (queued ? CELL_QUEUED_RETRY_MS : periodMs);
+}
+
 // Failure streaks kept per modem socket slot, so a success on one slot does
 // not clear the streak of a slot that keeps failing.
 template <uint8_t N>

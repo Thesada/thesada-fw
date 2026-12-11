@@ -47,3 +47,15 @@ inline bool configWifiDupNew(JsonVariantConst staged, JsonVariantConst live, int
   }
   return false;
 }
+
+enum WifiPowerSave : uint8_t { WIFI_POWER_SAVE_NONE = 0, WIFI_POWER_SAVE_MIN = 1, WIFI_POWER_SAVE_MAX = 2 };
+
+// wifi.power_save: "none", "min_modem" (core default on the S3) or "max_modem".
+// in: config text, out flag for a known value. out: the mode, min_modem when unknown.
+inline WifiPowerSave wifiPowerSaveMode(const char* v, bool* known) {
+  if (known) *known = true;
+  if (v && strcmp(v, "none") == 0) return WIFI_POWER_SAVE_NONE;
+  if (v && strcmp(v, "max_modem") == 0) return WIFI_POWER_SAVE_MAX;
+  if (known) *known = v && strcmp(v, "min_modem") == 0;
+  return WIFI_POWER_SAVE_MIN;
+}

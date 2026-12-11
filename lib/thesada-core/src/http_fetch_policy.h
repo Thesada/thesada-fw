@@ -50,9 +50,12 @@ enum TlsYield {
   TLS_YIELD_DROP,      // drop the session and hold the reconnect
 };
 
-// in: as tlsHeapYieldDue. out: what the caller's TLS session needs from MQTT.
-inline TlsYield tlsHeapYieldPlan(bool mqttUp, uint32_t maxAlloc, bool inClientCall) {
+// in: as tlsHeapYieldDue, largest PSRAM block when mbedTLS allocates there (0 when not).
+// out: what the caller's TLS session needs from MQTT. With PSRAM both sessions fit.
+inline TlsYield tlsHeapYieldPlan(bool mqttUp, uint32_t maxAlloc, bool inClientCall,
+                                 uint32_t psramMax = 0) {
   if (inClientCall) return TLS_YIELD_NONE;
+  if (psramMax >= TLS_SECOND_SESSION_MIN_ALLOC) return TLS_YIELD_NONE;
   if (!mqttUp) return TLS_YIELD_HOLD;
   return tlsHeapYieldDue(mqttUp, maxAlloc, inClientCall) ? TLS_YIELD_DROP : TLS_YIELD_NONE;
 }
@@ -60,6 +63,40 @@ inline TlsYield tlsHeapYieldPlan(bool mqttUp, uint32_t maxAlloc, bool inClientCa
 // A pin is a TLS session still running past its hold timer. in: pins, as tlsHoldActive. out: held.
 inline bool tlsReconnectHeld(uint32_t pins, uint32_t nowMs, uint32_t sinceMs, uint32_t holdMs) {
   return pins > 0 || tlsHoldActive(nowMs, sinceMs, holdMs);
+}
+
+// Sleep waits this long for MQTT to come back after a planned drop, so the
+// "sleeping" status replaces the "online" the will-less DISCONNECT left.
+static constexpr uint32_t MQTT_REJOIN_HOLD_MS = 120000;
+
+// in: a planned drop has not reconnected yet, ms since it. out: hold sleep.
+inline bool mqttRejoinOwed(bool dropped, uint32_t sinceMs) { return dropped && sinceMs < MQTT_REJOIN_HOLD_MS; }
+
+// A loop-task TLS caller waits this long for another owner's pinned session.
+static constexpr uint32_t TLS_PIN_WAIT_MS = 60000;
+
+enum TlsPinStep : uint8_t { TLS_PIN_RUN = 0, TLS_PIN_WAIT_START, TLS_PIN_WAIT, TLS_PIN_EXPIRED };
+
+struct TlsPinWait {
+  bool     waiting;
+  uint32_t sinceMs;
+};
+
+// One loop pass of a caller that may not start beside a pinned session.
+// in/out: wait state. in: a pin is held, now. out: run, or wait (start, on, expired = run).
+inline TlsPinStep tlsPinWaitStep(TlsPinWait& w, bool pinned, uint32_t nowMs) {
+  if (!pinned) {
+    w.waiting = false;
+    return TLS_PIN_RUN;
+  }
+  if (!w.waiting) {
+    w.waiting = true;
+    w.sinceMs = nowMs;
+    return TLS_PIN_WAIT_START;
+  }
+  if (nowMs - w.sinceMs < TLS_PIN_WAIT_MS) return TLS_PIN_WAIT;
+  w.waiting = false;
+  return TLS_PIN_EXPIRED;
 }
 
 struct HttpPreview {

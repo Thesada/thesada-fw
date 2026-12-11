@@ -83,6 +83,22 @@ void test_null_index_is_allowed(void) {
   TEST_ASSERT_TRUE(configWifiDupNew(s.as<JsonVariantConst>(), live.as<JsonVariantConst>(), nullptr));
 }
 
+// wifi.power_save maps each name, and anything else falls back to the core default.
+void test_power_save_mode(void) {
+  bool known = false;
+  TEST_ASSERT_EQUAL(WIFI_POWER_SAVE_NONE, wifiPowerSaveMode("none", &known));
+  TEST_ASSERT_TRUE(known);
+  TEST_ASSERT_EQUAL(WIFI_POWER_SAVE_MAX, wifiPowerSaveMode("max_modem", &known));
+  TEST_ASSERT_TRUE(known);
+  TEST_ASSERT_EQUAL(WIFI_POWER_SAVE_MIN, wifiPowerSaveMode("min_modem", &known));
+  TEST_ASSERT_TRUE(known);
+  TEST_ASSERT_EQUAL(WIFI_POWER_SAVE_MIN, wifiPowerSaveMode("off", &known));
+  TEST_ASSERT_FALSE(known);
+  TEST_ASSERT_EQUAL(WIFI_POWER_SAVE_MIN, wifiPowerSaveMode(nullptr, &known));
+  TEST_ASSERT_FALSE(known);
+  TEST_ASSERT_EQUAL(WIFI_POWER_SAVE_NONE, wifiPowerSaveMode("none", nullptr));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_distinct_networks_pass);
@@ -91,5 +107,6 @@ int main(int, char**) {
   RUN_TEST(test_duplicate_already_live_does_not_block_edits);
   RUN_TEST(test_new_duplicate_beside_a_live_one_is_refused);
   RUN_TEST(test_null_index_is_allowed);
+  RUN_TEST(test_power_save_mode);
   return UNITY_END();
 }

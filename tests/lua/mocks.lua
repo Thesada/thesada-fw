@@ -320,8 +320,8 @@ function M.install()
       record("Telegram.send", chat_id, msg)
       return true
     end,
-    broadcast = function(msg, code)
-      record("Telegram.broadcast", msg, code)
+    broadcast = function(msg, code, severity)
+      record("Telegram.broadcast", msg, code, severity)
       return true
     end,
   }

@@ -45,23 +45,16 @@ def encode_signed_bytes(alg, key_id, target, version, size, sha256):
     return bytes(out)
 
 
-def generate_manifest(source, target, env):
-    """Generate firmware.json manifest with SHA256 hash after build.
+def write_manifest(bin_path, manifest_path, config_h, target):
+    """Write the manifest nodes fetch to check for updates.
 
-    Reads FIRMWARE_VERSION from config.h, computes SHA256 of the compiled
-    binary, and writes a manifest JSON file. This file is what nodes fetch
-    to check for updates.
-
-    Output: build/firmware.json alongside build/firmware.bin
+    in:  the firmware binary, the manifest path to write, the config header
+    that carries FIRMWARE_VERSION, the env name a signature names as target.
+    out: none, writes manifest_path. Raises ValueError on a bad target.
     """
-    project_dir = env.subst("$PROJECT_DIR")
-    bin_path = os.path.join(project_dir, "build", "firmware.bin")
-    manifest_path = os.path.join(project_dir, "build", "firmware.json")
-    config_h = os.path.join(project_dir, "src", "thesada_config.h")
-
-    if not os.path.exists(bin_path):
-        print("WARNING: build/firmware.bin not found - skipping manifest generation")
-        return
+    if not isinstance(target, str) or len(target) > SIG_FIELD_MAX \
+            or not _SIG_FIELD_RE.fullmatch(target):
+        raise ValueError(f"target malformed: {target!r}")
 
     # Read version from config.h
     version = "0.0.0"
@@ -95,17 +88,41 @@ def generate_manifest(source, target, env):
         "version": version,
         "url": url,
         "sha256": digest,
-        "size": bin_size
+        "size": bin_size,
+        "target": target,
     }
 
     os.makedirs(os.path.dirname(manifest_path), exist_ok=True)
     with open(manifest_path, "w") as f:
         json.dump(manifest, f, indent=2)
 
-    print(f"Manifest: build/firmware.json")
+    print(f"Manifest: {manifest_path}")
     print(f"  version: {version}")
     print(f"  sha256:  {digest}")
     print(f"  size:    {bin_size} bytes")
+    print(f"  target:  {target}")
+
+def generate_manifest(source, target, env):
+    """SCons post action: build/firmware.json from build/firmware.bin."""
+    project_dir = env.subst("$PROJECT_DIR")
+    bin_path = os.path.join(project_dir, "build", "firmware.bin")
+    if not os.path.exists(bin_path):
+        print("WARNING: build/firmware.bin not found - skipping manifest generation")
+        return
+    write_manifest(bin_path, os.path.join(project_dir, "build", "firmware.json"),
+                   os.path.join(project_dir, "src", "thesada_config.h"), env["PIOENV"])
+
 
 if env is not None:
     env.AddPostAction("$BUILD_DIR/${PROGNAME}.bin", generate_manifest)
+elif __name__ == "__main__":
+    # make dist: SCons skips post actions on an unchanged bin, so dist writes its own.
+    import sys
+    if len(sys.argv) != 4:
+        sys.exit("usage: generate_manifest.py FIRMWARE.bin MANIFEST.json TARGET_ENV")
+    try:
+        write_manifest(sys.argv[1], sys.argv[2],
+                       os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                    "src", "thesada_config.h"), sys.argv[3])
+    except ValueError as e:
+        sys.exit(f"generate_manifest.py: {e}")

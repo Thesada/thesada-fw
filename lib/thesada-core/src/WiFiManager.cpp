@@ -17,6 +17,7 @@
 #include "Log.h"
 #include "Watchdog.h"
 #include "boot_wait_policy.h"
+#include "config_wifi_policy.h"
 #include <WiFi.h>
 #include <DNSServer.h>
 #include <time.h>
@@ -70,6 +71,13 @@ static void copyNtpHost(char* dst, const char* host, const char* def, const char
 void WiFiManager::begin() {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(false);
+  // Modem sleep holds inbound frames until the next DTIM beacon. Every STA start applies it.
+  const char* ps    = Config::get()["wifi"]["power_save"] | "min_modem";
+  bool        known = true;
+  const WifiPowerSave mode = wifiPowerSaveMode(ps, &known);
+  WiFi.setSleep((wifi_ps_type_t)mode);
+  if (known) Log::kvf(TAG, "wifi.power_save mode=%s", ps);
+  else Log::kvfw(TAG, "wifi.power_save mode=min_modem reason=unknown_value");
   scanAndConnect();
 }
 

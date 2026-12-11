@@ -23,7 +23,7 @@ help: ## Show this help
 ##@ Setup
 
 .PHONY: setup
-setup: setup-py setup-sys setup-hooks ## Everything a clean clone needs: Python tools, cppcheck, clang-tidy, Lua, git hooks
+setup: setup-py setup-sys setup-hooks ## Everything a clean clone needs: Python tools, cppcheck, clang-tidy, Lua, libsodium, git hooks
 
 .PHONY: setup-py
 setup-py: ## PlatformIO, intelhex and gcovr via pipx when present (NO_PIPX=1 forces pip)
@@ -35,10 +35,10 @@ setup-py: ## PlatformIO, intelhex and gcovr via pipx when present (NO_PIPX=1 for
 	fi
 
 .PHONY: setup-sys
-setup-sys: ## cppcheck, clang-tidy and Lua via brew, or apt-get with sudo
-	@if command -v brew >/dev/null; then brew install cppcheck llvm lua; \
-	elif command -v apt-get >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y -qq cppcheck clang-tidy lua5.3; \
-	else echo "setup-sys: install cppcheck, clang-tidy and Lua 5.3+ by hand"; exit 1; fi
+setup-sys: ## cppcheck, clang-tidy, Lua and libsodium via brew, or apt-get with sudo
+	@if command -v brew >/dev/null; then brew install cppcheck llvm lua libsodium; \
+	elif command -v apt-get >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y -qq cppcheck clang-tidy lua5.3 libsodium-dev; \
+	else echo "setup-sys: install cppcheck, clang-tidy, Lua 5.3+ and libsodium by hand"; exit 1; fi
 
 .PHONY: setup-hooks
 setup-hooks: ## Link the git hooks: invariant ledger, commit-msg lint
@@ -64,16 +64,24 @@ build-minimal: ## esp32-owb with every optional module off; proves core builds a
 
 .PHONY: dist
 dist: ## What a release ships: every env, the minimal build, build/boards/
+	$(MAKE) dist-bench
+	$(MAKE) dist-owb
+
+.PHONY: dist-owb
+dist-owb: ## The shipped half of dist: owb, rescue, minimal, build/boards/ and build/firmware.*
 	mkdir -p build/boards
 	$(PIO) run -e esp32-owb
 	cp .pio/build/esp32-owb/firmware.bin build/boards/firmware-owb.bin
-	cp build/firmware.json build/boards/firmware-owb.json
+	python3 scripts/generate_manifest.py build/boards/firmware-owb.bin build/boards/firmware-owb.json esp32-owb
 	$(PIO) run -e esp32-owb-rescue
 	cp .pio/build/esp32-owb-rescue/firmware.bin build/boards/firmware-owb-rescue.bin
-	$(PIO) run $(foreach e,$(BENCH_ENVS),-e $(e))
 	$(MAKE) build-minimal
 	cp build/boards/firmware-owb.bin build/firmware.bin
 	cp build/boards/firmware-owb.json build/firmware.json
+
+.PHONY: dist-bench
+dist-bench: ## The bench half of dist: every board env outside owb and rescue, compile only
+	$(PIO) run $(foreach e,$(BENCH_ENVS),-e $(e))
 
 .PHONY: compiledb
 compiledb: ## compile_commands.json for ENV, for clang-tidy and editors
@@ -99,10 +107,15 @@ test-lua: ## Lua rules harness against the mocked bindings
 	$(LUA) tests/lua/run_all.lua
 
 .PHONY: test-gates
-test-gates: ## Self-test the invariant-ledger gate and the release tag check (CI runs both in the invariant-ledger job), then the manifest signed-bytes encoder
+test-gates: ## Self-test the invariant-ledger gate and the release tag check (CI runs both in the invariant-ledger job), then the manifest signed-bytes encoder, the signed upload headers, the signed OTA dev-mode gate, the dist manifest on a warm cache, the dashboard HTML gate and the SD access gate
 	./tests/test_invariant_ledger.sh
 	./tests/test_release_target.sh
 	python3 tests/test_manifest_sig.py
+	python3 tests/test_ota_upload.py
+	python3 tests/test_ota_sig_dev.py
+	./tests/test_dist_manifest.sh
+	./tests/test_dashboard_html.sh
+	python3 tests/test_sd_access.py
 
 .PHONY: coverage
 coverage: ## Per-file line-coverage floors from scripts/coverage-floors.txt
@@ -112,7 +125,7 @@ coverage: ## Per-file line-coverage floors from scripts/coverage-floors.txt
 ci: test lint coverage dist ## Local CI: host tests, lint, coverage floors, every board build
 
 .PHONY: lint
-lint: ## cppcheck + clang-tidy on the pure units, the ADS1115 readADC_ ban, then the path-safety, lib-deps, Lua-entry, route-auth and config-mask gates
+lint: ## cppcheck + clang-tidy on the pure units, the ADS1115 readADC_ ban, then the path-safety, lib-deps, Lua-entry, route-auth, config-mask and dashboard HTML gates
 	./scripts/static-check.sh
 	./scripts/tidy-check.sh
 	./scripts/check-path-safety.sh
@@ -120,6 +133,7 @@ lint: ## cppcheck + clang-tidy on the pure units, the ADS1115 readADC_ ban, then
 	./scripts/check-lua-entry.sh
 	./scripts/check-route-auth.sh
 	./scripts/check-config-mask.sh
+	./scripts/check-dashboard-html.sh
 
 .PHONY: tidy
 tidy: ## clang-tidy alone (.clang-tidy), via the native test units

@@ -28,8 +28,13 @@ static const int      LUA_HOOK_COUNT       = 1000;
 // Telegram and webhook POST after a fed DNS resolve: TCP connect and the write
 // (socket timeout each), TLS handshake (core 3 default 120 s), status-line deadline.
 static const uint32_t TELEGRAM_IO_MS           = 5000;
-static const uint32_t TELEGRAM_HANDSHAKE_S     = 10;
+static const uint32_t TELEGRAM_HANDSHAKE_S     = 8;
 static const uint32_t TELEGRAM_HTTP_TIMEOUT_MS = 5000;
+
+// One POST end to end: connect, handshake, two writes, status line. The yield's hold,
+// a fallback: Telegram pins the hold for the whole item.
+static const uint32_t TELEGRAM_POST_BOUND_MS =
+    3 * TELEGRAM_IO_MS + TELEGRAM_HANDSHAKE_S * 1000UL + TELEGRAM_HTTP_TIMEOUT_MS;
 
 // in: requested sleep. out: the sleep a fed step takes, 1..WAIT_STEP_MAX_MS.
 inline uint32_t waitStepMs(uint32_t ms) {

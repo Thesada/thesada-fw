@@ -1,11 +1,12 @@
 // thesada-fw - LoRaRadio.cpp
-// RadioLib SX1262 implementation. This TU deliberately does NOT include any
-// thesada-core header, so RadioLib's `class Module` is the only `Module` in
-// scope (thesada-core defines its own). Sequence matches the validated bench
+// RadioLib SX1262 implementation. The only thesada-core header here is the
+// pure lora_units_policy.h, so RadioLib's `class Module` is the only `Module`
+// in scope (thesada-core defines its own). Sequence matches the validated bench
 // probe: FSPI, DIO1 NC (poll getIrqFlags), MCU RF switch via setRfSwitchPins.
 // SPDX-License-Identifier: GPL-3.0-only
 #include "LoRaRadio.h"
 #include <RadioLib.h>
+#include <lora_units_policy.h>
 #include <SPI.h>
 
 // A missing SX1262 holds BUSY. RadioLib waits that out and the task watchdog fires.
@@ -42,13 +43,22 @@ static bool sx1262Answers(uint8_t nss, uint8_t sck, uint8_t miso, uint8_t mosi,
 int LoRaRadio::begin(uint8_t nss, uint8_t sck, uint8_t miso, uint8_t mosi,
                      uint8_t nrst, uint8_t busy, uint8_t rxen, uint8_t txen,
                      float freq, float bw, uint8_t sf, uint8_t cr,
-                     uint8_t syncWord, int8_t power, uint16_t preamble, float tcxo) {
+                     uint8_t syncWord, int8_t power, uint16_t preamble) {
   if (!sx1262Answers(nss, sck, miso, mosi, nrst, busy)) return ERR_NO_MODULE;
   _spi = new SPIClass(FSPI);
   _spi->begin(sck, miso, mosi, nss);
   _radio = new SX1262(new Module(nss, RADIOLIB_NC, nrst, busy, *_spi));
 
-  int st = _radio->begin(freq, bw, sf, cr, syncWord, power, preamble, tcxo);
+  ConfigLoRa_t cfg;
+  cfg.frequency       = lora::mhzToHz(freq);
+  cfg.bandwidth       = lora::khzToHz(bw);
+  cfg.spreadingFactor = sf;
+  cfg.codingRate      = cr;
+  cfg.syncWord        = syncWord;
+  cfg.power           = power;
+  cfg.preambleLength  = preamble;
+  _radio->tcxoVoltage = RadioLibTCXOVoltage_t::Voltage1V6;
+  int st = _radio->begin(cfg);
   if (st == RADIOLIB_ERR_NONE) _radio->setRfSwitchPins(rxen, txen);
   return st;
 }
@@ -76,7 +86,7 @@ bool LoRaRadio::transmit(const char* msg, uint32_t timeoutMs) {
 
 bool LoRaRadio::transmit(const uint8_t* data, size_t len, uint32_t timeoutMs) {
   _radio->standby();
-  if (_radio->startTransmit(const_cast<uint8_t*>(data), len) != RADIOLIB_ERR_NONE) {
+  if (_radio->startTransmit(data, len) != RADIOLIB_ERR_NONE) {
     _radio->finishTransmit();
     return false;
   }

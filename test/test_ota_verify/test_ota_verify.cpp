@@ -49,6 +49,22 @@ void test_each_missing_field_invalidates(void) {
   TEST_ASSERT_FALSE(otaManifestValid("26.09.1", "https://h/f.bin", ""));
 }
 
+// A version with a quote or backslash would break the status/ota JSON it goes into.
+void test_version_with_json_characters_invalidates(void) {
+  TEST_ASSERT_TRUE(otaManifestValid("26.12.4-rc1+b2_x", "https://h/f.bin", SHA_OK));
+  TEST_ASSERT_FALSE(otaManifestValid("26.12.4\"preview", "https://h/f.bin", SHA_OK));
+  TEST_ASSERT_FALSE(otaManifestValid("26.12.4\\x", "https://h/f.bin", SHA_OK));
+  TEST_ASSERT_FALSE(otaManifestValid("26.12 4", "https://h/f.bin", SHA_OK));
+  TEST_ASSERT_FALSE(otaManifestValid("26.12.4\n", "https://h/f.bin", SHA_OK));
+  char longest[OTA_VERSION_MAX + 2];
+  memset(longest, '1', OTA_VERSION_MAX);
+  longest[OTA_VERSION_MAX] = '\0';
+  TEST_ASSERT_TRUE(otaManifestValid(longest, "https://h/f.bin", SHA_OK));
+  longest[OTA_VERSION_MAX] = '1';
+  longest[OTA_VERSION_MAX + 1] = '\0';
+  TEST_ASSERT_FALSE(otaManifestValid(longest, "https://h/f.bin", SHA_OK));
+}
+
 void test_null_fields_invalidate(void) {
   TEST_ASSERT_FALSE(otaManifestValid(nullptr, "u", SHA_OK));
   TEST_ASSERT_FALSE(otaManifestValid("v", nullptr, SHA_OK));
@@ -546,6 +562,7 @@ int main(int, char**) {
   RUN_TEST(test_no_ca_with_optin_is_insecure_not_refused);
   RUN_TEST(test_complete_manifest_is_valid);
   RUN_TEST(test_each_missing_field_invalidates);
+  RUN_TEST(test_version_with_json_characters_invalidates);
   RUN_TEST(test_null_fields_invalidate);
   RUN_TEST(test_manifest_cap_boundary);
   RUN_TEST(test_newer_across_each_field);

@@ -44,7 +44,7 @@ The primary realistic risks are:
 
 - A malicious actor on the same local network hijacking MQTT or the captive portal
 - A malicious actor on the same local network sniffing or hijacking the plaintext HTTP admin interface (see below)
-- A compromised OTA update being accepted without signature verification (no firmware signing is currently implemented)
+- A compromised OTA update being accepted without signature verification. The Ed25519 manifest check exists, but it refuses only in a build that compiles in release keys (`ota_sig_keys.h`) and sets `-DOTA_SIG_ENFORCE`. With keys alone it checks and logs, the rollout step before enforcing. Rescue builds, USB and serial flashing are never checked. A dev-mode bench build (`-DOTA_SIG_DEV_MODE`) takes unsigned images by design, and release and field envs refuse to compile it
 - Credential leakage via the config interface if the admin pairing is handled carelessly
 
 Public exploits against this codebase are unlikely to have widespread impact, but fixes will still be taken seriously and addressed.
