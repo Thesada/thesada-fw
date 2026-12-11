@@ -308,7 +308,10 @@ struct StageFs : FakeFs {
   bool live       = true;
   bool opens      = true;
   bool hasLive() { return live; }
-  bool parse(JsonDocument& doc, DeserializationError& err) { return opens && FakeFs::parse(doc, err); }
+  // The loader is a template, so this hides FakeFs::parse on purpose.
+  bool parse(JsonDocument& doc, DeserializationError& err) {  // NOLINT(bugprone-derived-method-shadowing-base-method)
+    return opens && FakeFs::parse(doc, err);
+  }
   bool copyLive(JsonDocument& doc) {
     if (!liveCopies) return false;
     doc["mqtt"]["broker"] = "live.example";
@@ -570,7 +573,7 @@ static std::string nested(int n) {
   std::string t;
   for (int i = 1; i < n; i++) t += "{\"a\":";
   t += "{}";
-  for (int i = 1; i < n; i++) t += "}";
+  for (int i = 1; i < n; i++) t += '}';
   return t;
 }
 

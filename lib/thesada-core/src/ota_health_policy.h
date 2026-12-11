@@ -132,15 +132,39 @@ inline uint32_t otaHealthNextCrashStreak(uint32_t previous, OtaResetClass kind) 
   return previous;
 }
 
-// Mark a pending image after MQTT connects or OTA_HEALTH_MIN_MS up.
-// A streak at the limit never confirms. in: pending, mqtt up, uptime ms,
-// crash streak. out: true to confirm.
+// Mark a pending image after MQTT connects, or OTA_HEALTH_MIN_MS up when the other
+// slot holds no proven image. A streak at the limit never confirms.
+// in: pending, mqtt up, uptime ms, crash streak, other slot proven. out: true to confirm.
 inline bool otaHealthShouldMark(bool pending, bool mqttUp, uint32_t uptimeMs,
-                                uint32_t crashStreak) {
+                                uint32_t crashStreak, bool otherProven = false) {
   if (!pending) return false;
   if (crashStreak >= OTA_HEALTH_CRASH_LIMIT) return false;
   if (mqttUp) return true;
+  if (otherProven) return false;
   return uptimeMs >= OTA_HEALTH_MIN_MS;
+}
+
+// A pending image with a proven one behind it gets this long to reach the broker.
+#define OTA_BROKER_NEVER_MS (15u * 60u * 1000u)
+
+// in: proven record and its length, running and other slot addresses.
+// out: the record names the other slot, so it holds the last image that reached the broker.
+inline bool otaHealthOtherProven(const uint8_t* stored, size_t storedLen, uint32_t runningAddr,
+                                 uint32_t otherAddr) {
+  if (!stored || storedLen != OTA_IMAGE_ID_LEN || otherAddr == runningAddr) return false;
+  uint32_t addr = 0;
+  for (size_t i = 0; i < 4; i++) addr |= (uint32_t)stored[i] << (8 * i);
+  return addr == otherAddr;
+}
+
+// in: pending, other slot proven, MQTT up this boot, uptime ms. out: roll back to the proven slot.
+inline bool otaHealthBrokerNeverDue(bool pending, bool otherProven, bool mqttUp, uint32_t uptimeMs) {
+  return pending && otherProven && !mqttUp && uptimeMs >= OTA_BROKER_NEVER_MS;
+}
+
+// How long a pending image may wait for its confirm. in: other slot proven. out: ms.
+inline uint32_t otaHealthConfirmGateMs(bool otherProven) {
+  return otherProven ? OTA_BROKER_NEVER_MS : OTA_HEALTH_MIN_MS;
 }
 
 // True once uptime has run OTA_HEALTH_SETTLE_MS, and that long again since the

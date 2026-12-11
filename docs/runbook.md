@@ -18,7 +18,7 @@ What the user sees: the device drops mTLS and the app has pushed it into **passw
 ## OTA bricked the device (factory recovery)
 
 1. First check it is actually bricked vs mid-recovery: on serial, read the boot line `Boot reset=<reason>` (`main.cpp:35`) and `ota.status` (`pending_verify` / `valid` / `invalid`, `Shell.cpp:1550`).
-2. Bootloader rollback is compiled in (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`) and health-gated: a new OTA image is marked valid on its first MQTT session or after five minutes up, and three crash resets in a row switch back to the other slot (26.10.1 and later, see [invariants](invariants.md)). A USB-flashed image is never rolled back. If the device rolled back on its own to the prior image, it may already be recovering.
+2. Bootloader rollback is compiled in (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`) and health-gated: a new OTA image is marked valid on its first MQTT session or after five minutes up (with a proven image in the other slot: MQTT only, and `reason=broker_never` rolls back after 15 min), and three crash resets in a row switch back to the other slot (26.10.1 and later, see [invariants](invariants.md)). A USB-flashed image is never rolled back. If the device rolled back on its own to the prior image, it may already be recovering.
 3. If it is boot-looping on a bad image: there is **no OTA-side recovery** - recover over **serial/USB reflash** with a known-good build. *(Exact flash command/board target: use the project's standard PlatformIO upload for that board; verify the port first.)*
 4. After reflash, re-pair (cert was not affected unless you erased NVS).
 5. Note: no dedicated boot-loop counter exists (only a monotonic brownout counter, `main.cpp:52`).
@@ -72,9 +72,24 @@ What the user sees: the device drops mTLS and the app has pushed it into **passw
 
 ## Telegram bot token rotated
 
-1. Symptom: Telegram alerts stop; fw logs `HTTP 401/404 for ...` (`TelegramModule.cpp:185`). Alerts still reach the app over MQTT (only the Telegram channel is down) - and this failure is **log-only**, not surfaced (see failure-modes/alerts.md).
+1. Symptom: Telegram alerts stop. `<prefix>/status/telegram` shows `"ok":false,"reason":"http","status":401` and the app gets one crit `telegram_failed` alert. Alerts still reach the app over MQTT.
 2. Update the token on the device: `secret.set` (or `config.set`) the `bot_token`, then re-provision / restart. *(Confirm the exact key name on the running build.)*
-3. Verify: send a test alert and confirm delivery; the `HTTP 401` log clears.
+3. Verify: `telegram.test`, then `telegram.last` after the reconnect shows `http=200`. The next alert sets `status/telegram` to `"ok":true`.
+
+## Telegram alerts stop with tls_err
+
+1. Symptom: `<prefix>/status/telegram` shows `"reason":"tls"`. Read `tls_err`.
+2. `-32512` (`-0x7F00`): the handshake ran out of internal heap.
+   1. Find `mqtt.tls_heap_yield by=telegram` in the log before the send. `drop=1`: MQTT was closed first. `drop=0`: MQTT was already down. No such line: MQTT stayed up beside the handshake (internal block 40000 B or more, or `tls.psram` on with a PSRAM block that size).
+   2. Run `telegram.test`, then `telegram.last`. Read `max_before`, `free_before` and `min_during`.
+   3. A `min_during` near 0 with MQTT closed or down means something else holds internal heap. Note the numbers in the board's issue.
+3. `-9984` (`-0x2700`): the Telegram chain no longer verifies against the board's root. Upload the new root as `/telegram-ca.crt` and restart.
+4. `-1`: the TCP connect to api.telegram.org failed, or the handshake ran past 8 s. Run `telegram.test` again. A second `-1` points at the site's internet path.
+5. `0`: the name did not resolve inside the connect. Run `telegram.test` again, then check the site's DNS.
+6. Any other code: check that `/telegram-ca.crt`, if present, is one PEM root, then run `telegram.test` again.
+7. Verify: `telegram.test`, then `telegram.last` shows `http=200`.
+
+No `status/telegram` at all: the board has sent nothing since it got 26.12.4, or it runs an older build. `boot.info` shows the version.
 
 ## Site power outage (UPS mode)
 

@@ -104,6 +104,17 @@ void test_frame_too_big_or_null_gives_zero(void) {
   TEST_ASSERT_EQUAL_UINT(0, alertMessageFit("warn", "c", "hi", 0));
 }
 
+// The three app severities pass, anything else (null, empty, wrong case) is warn.
+void test_severity_known_or_warn(void) {
+  TEST_ASSERT_EQUAL_STRING("info", alertSeverity("info"));
+  TEST_ASSERT_EQUAL_STRING("warn", alertSeverity("warn"));
+  TEST_ASSERT_EQUAL_STRING("crit", alertSeverity("crit"));
+  TEST_ASSERT_EQUAL_STRING("warn", alertSeverity(nullptr));
+  TEST_ASSERT_EQUAL_STRING("warn", alertSeverity(""));
+  TEST_ASSERT_EQUAL_STRING("warn", alertSeverity("CRIT"));
+  TEST_ASSERT_EQUAL_STRING("warn", alertSeverity("critical"));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_short_message_fits_whole);
@@ -116,5 +127,6 @@ int main(int, char**) {
   RUN_TEST(test_utf8_cut_keeps_whole_chars);
   RUN_TEST(test_cut_never_splits_a_utf8_char);
   RUN_TEST(test_frame_too_big_or_null_gives_zero);
+  RUN_TEST(test_severity_known_or_warn);
   return UNITY_END();
 }

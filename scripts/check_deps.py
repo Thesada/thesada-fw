@@ -38,7 +38,7 @@ PIO_LIBS = [
     ("milesburton/DallasTemperature", "4.0.6"),
     ("vshymanskyy/TinyGSM",          "0.12.0"),
     ("adafruit/Adafruit ADS1X15",    "2.6.2"),
-    ("jgromes/RadioLib",             "7.0.0"),
+    ("jgromes/RadioLib",             "8.0.0"),
     ("esp32async/ESPAsyncWebServer", "3.12.1"),
     ("esp32async/AsyncTCP",          "3.5.0"),
 ]

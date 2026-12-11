@@ -389,7 +389,7 @@ void test_file_read_resource_failure_refused(void) {
   std::string deep;
   for (int i = 0; i <= CONFIG_MAX_DEPTH; i++) deep += "{\"a\":";
   deep += flat;
-  for (int i = 0; i <= CONFIG_MAX_DEPTH; i++) deep += "}";
+  for (int i = 0; i <= CONFIG_MAX_DEPTH; i++) deep += '}';
   TEST_ASSERT_EQUAL(CFG_READ_REFUSE, configFileReadMasked("/notes.json", deep.c_str(), deep.size(), out));
   alloc.armed = false;
   TEST_ASSERT_EQUAL(CFG_READ_MASKED, configFileReadMasked("/notes.json", flat, strlen(flat), out, &alloc));

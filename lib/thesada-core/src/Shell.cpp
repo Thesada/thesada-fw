@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "Shell.h"
+#include "main_heap.h"
+#include "AllocStats.h"
+#include "TlsHeal.h"
 #include "config_scalar_policy.h"
 #include "Identity.h"
 #include "Config.h"
@@ -50,7 +53,7 @@
 
 ShellEntry Shell::_commands[MAX_COMMANDS];
 int Shell::_commandCount = 0;
-char Shell::_parseBuf[SHELL_NEST_MAX][SHELL_LINE_MAX];
+PsramArray<char[SHELL_LINE_MAX], SHELL_NEST_MAX> Shell::_parseBuf;
 bool Shell::_failed[SHELL_NEST_MAX] = {};
 int  Shell::_depth = 0;
 
@@ -1277,11 +1280,11 @@ static void cmd_mqtt(int argc, char** argv, const ShellOutput& out) {
   out(line);
 
   snprintf(line, sizeof(line), "  subs: %u/%u",
-           (unsigned)MQTTClient::_subs.count(), (unsigned)MQTT_MAX_SUBS);
+           (unsigned)MQTTClient::_subs->count(), (unsigned)MQTT_MAX_SUBS);
   out(line);
   {
     unsigned i = 0;
-    MQTTClient::_subs.forEachActive([&](const char* topic) {
+    MQTTClient::_subs->forEachActive([&](const char* topic) {
       snprintf(line, sizeof(line), "  [%u] %s", i++, topic);
       out(line);
     });
@@ -2054,6 +2057,20 @@ static void cmd_heap(int argc, char** argv, const ShellOutput& out) {
 #else
   out("PSRAM: not enabled in build");
 #endif
+  snprintf(line, sizeof(line), "Main: free %lu B  largest %lu B", (unsigned long)mainHeapFree(),
+           (unsigned long)mainHeapLargest());
+  out(line);
+  snprintf(line, sizeof(line), "TLS alloc: %s  failed allocs: %lu (last caps 0x%lx size %lu B)",
+           TlsHeal::mode() == TLS_ALLOC_PSRAM ? "psram" : "internal", (unsigned long)AllocStats::count(),
+           (unsigned long)AllocStats::lastCaps(), (unsigned long)AllocStats::lastSize());
+  out(line);
+  // Positive control for the failed-alloc counter: ask for more than the chip has.
+  if (argc > 1 && strcmp(argv[1], "--fail-test") == 0) {
+    void* p = heap_caps_malloc(64u * 1024u * 1024u, MALLOC_CAP_8BIT);
+    free(p);
+    snprintf(line, sizeof(line), "fail test: failed allocs now %lu", (unsigned long)AllocStats::count());
+    out(line);
+  }
 }
 
 static void cmd_uptime(int argc, char** argv, const ShellOutput& out) {
@@ -2070,6 +2087,8 @@ static void cmd_version(int argc, char** argv, const ShellOutput& out) {
   char line[96];
   snprintf(line, sizeof(line), "thesada-fw v%s (%s %s)", FIRMWARE_VERSION, __DATE__, __TIME__);
   out(line);
+  if (OTAUpdate::sigDevMode()) out("ota: dev mode, unsigned images accepted");
+  if (strcmp(OTAUpdate::sigMode(), "observe") == 0) out("ota: signature checked, not enforced");
 
   JsonObject cfg = Config::get();
   const char* devName   = Identity::nodeName();
@@ -2257,7 +2276,7 @@ void Shell::registerBuiltins() {
   registerCommand("version",       "Firmware version and build",    cmd_version);
   registerCommand("console.mode",  "Get/set console mode (normal|command)", cmd_console_mode);
   registerCommand("restart",       "Reboot device",                 cmd_restart);
-  registerCommand("heap",          "Free heap memory",              cmd_heap);
+  registerCommand("heap",          "Free heap memory [--fail-test]", cmd_heap);
   registerCommand("uptime",        "Device uptime",                 cmd_uptime);
   registerCommand("sensors",       "Sensor readings info",          cmd_sensors);
   registerCommand("selftest",      "Run self-test checks",          cmd_selftest);

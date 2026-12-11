@@ -6,12 +6,18 @@
 
 | Failure | Detection | Recovery |
 |---------|-----------|----------|
-| Bot token rotated / invalid (401/404) | `Log::warn "HTTP %d for %s"` (`TelegramModule.cpp:185`), returns false | The rule's own `<prefix>/alert` JSON still reaches the app (the rules example sends it). Telegram delivery failure is log-only (gap) |
-| Network down at send | `!WiFiManager::connected()` -> `Log::warn "WiFi down - skipping"` (`:135`) | No Telegram queue. The rule's own `<prefix>/alert` JSON still enqueues on the MQTT/cellular path |
-| Low heap (TLS would starve MQTT) | `freeHeap < floor` -> `Log::warn "...skipping (MQTT priority)"` (`:143`) | Intentional skip. The rule's own `<prefix>/alert` JSON still goes to MQTT. No Telegram retry |
-| Slow send inside a Lua alert callback (internet down, WiFi up: about 5 s per chat) | Past the credit cap only: `script.callback_error source=eventbus err="script.budget_exceeded ..."` | The binding gives its blocked time back to the script budget (`ScriptEngine::creditNative`, at most 60 s per callback), so the callback runs on. The rules example publishes its `<prefix>/alert` JSON and starts the cooldown before the send, so a callback cut off in it has still alerted the app and does not re-alert on every reading |
-| No bot_token / not ready | `Log::warn "No bot_token"` / `"not ready"` (`:154`) | Config fix required |
-| Bot-API MITM / no CA | No CA -> `Log::error "No Telegram CA - refusing insecure"` (`:86`) | **Fails closed** (client left unconfigured) - this is the fix for the old `setInsecure()` token leak |
+| Handshake out of internal heap beside the MQTT session | `telegram.send_failed status=-1 tls_err=-32512`, `status/telegram` `reason=tls` | From 26.12.4 a send closes the MQTT session first (`yieldTlsHeap`), unless `tls.psram` is on and PSRAM has a 40000 B block, and MQTT reconnects after the item, chats and webhook, up to 28 s per POST. The first failed send after boot or after a good one raises crit `telegram_failed` |
+| Bot token rotated / invalid (401/404) | `telegram.send_failed status=401`, `status/telegram` `ok:false reason=http`, crit `telegram_failed` once | Fix the token (runbook). The app alert still arrives |
+| TCP connect to api.telegram.org fails, or the handshake runs past 8 s (site uplink) | `status/telegram` `reason=tls tls_err=-1` | No retry. The next alert tries again. The app alert is not affected |
+| Telegram chain moves to a root the board does not hold | `status/telegram` `reason=tls tls_err=-9984` (`-0x2700`, verify failed) | Upload the new root as `/telegram-ca.crt` and restart |
+| Network down at send | `telegram.send_skipped reason=wifi_down`, `status/telegram` `reason=wifi_down`, crit `telegram_failed` once per break | No Telegram queue. The app alert still enqueues on the MQTT or cellular path |
+| Low heap after the MQTT yield | `telegram.send_skipped reason=heap_low` (`TELEGRAM_HEAP_FLOOR_BYTES`) | Intentional skip, no retry, shows in `status/telegram` |
+| More than four sends queued before `loop()` drains them | `telegram.send_skipped reason=queue_full` | The send is dropped. For `Telegram.broadcast` the app alert went out before the queue. A `Telegram.send` past the queue is lost. Lua `Telegram.send` and `broadcast` only queue, so a callback never waits on the network |
+| Another TLS session holds a pin (enroll job, `net.http`) | `telegram.wait_tls_pin` | The item waits up to 60 s, then runs and logs `telegram.wait_tls_pin_expired` |
+| MQTT reconnect after the Telegram drop stalls on a slow uplink | `mqtt.state_change ... reason=connection_lost tls_err=-26624` (10 s TLS write limit), usually at `mqtt.ha_discovery_published ... failed=N` | Reconnects on the normal backoff with the full retained set. Bench owb-debug lost about 1 in 4 reconnects this way on a WiFi link with modem sleep on (`wifi.power_save`) |
+| Deep sleep right after a Telegram drop | `sleep.state_change ... reason=module_hold` | Sleep waits up to 120 s for MQTT to come back, so `sleeping` replaces the `online` the DISCONNECT left |
+| No bot_token / not ready | `telegram.send_skipped reason=no_bot_token` / `reason=not_ready` | Config fix required |
+| Bot-API MITM / no CA | `telegram.ca_missing sends=fail_closed` | **Fails closed** (client left unconfigured) - this is the fix for the old `setInsecure()` token leak |
 
 ## fw -> app (MQTT publish path)
 
@@ -23,10 +29,9 @@
 
 ## Gaps
 
-- **Telegram delivery failure is log-only.** 401 / token-rotation / webhook failure produce only `Log::warn` (`:185`, `:256`); no `status/` MQTT topic, no retry, no re-pair. The operator cannot see that Telegram stopped delivering (the app path masks it).
+- **No Telegram retry.** A failed send stays failed. `status/telegram` and one crit `telegram_failed` per break show it, from 26.12.4. Webhook failures are still log-only.
 - **Webhook path uses `setInsecure()`** (`:92`) - unauthenticated TLS, MITM-exposed. Documented as intentional (may be self-signed/internal) but worth an explicit trust note.
 - **Alert payload > 256 B silently truncated** into `char payload[256]` (`MQTTClient.cpp:371`).
-- **The Telegram EventBus relay never lands in the app.** `TelegramModule::send` publishes `{"value": ...}` to EventBus `alert`, `MQTTClient` relays it to `<prefix>/alert` and the app drops it for the missing `severity`. Only a rule's own JSON publish reaches the app.
 - **No end-to-end delivery guarantee to the app.** QoS 0, publish return unchecked (`:874`, `:1957`); fire-and-forget, no app-level ack.
 
 ---

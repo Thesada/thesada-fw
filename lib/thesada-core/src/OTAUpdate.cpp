@@ -33,6 +33,10 @@
 #include <functional>
 #include <mbedtls/sha256.h>
 #include "ota_verify_policy.h"
+#include "ota_sig_keys.h"
+#ifdef ENABLE_OTA_SIG
+#include <sodium.h>
+#endif
 #include "http_url_policy.h"
 #include "ota_health_policy.h"
 #include "elapsed_policy.h"
@@ -99,6 +103,8 @@ extern "C" bool verifyRollbackLater() {
 }
 
 static bool _otaMqttUp = false;
+// The other slot holds the last image proven on the broker, set at boot.
+static bool _otaOtherProven = false;
 static bool _otaPending = false;
 static bool _otaStateKnown = false;
 static uint32_t _otaRunState = 0;  // running slot's otadata state, once _otaStateKnown
@@ -422,6 +428,11 @@ uint32_t OTAUpdate::recordBootStreak(int resetReason, uint32_t* brownoutsOut) {
       prefs.isKey("proven_id") ? prefs.getBytes("proven_id", stored, sizeof(stored)) : 0;
   bool proven = haveId && otaHealthImageProven(stored, storedLen, id);
   _otaProvenDone = proven;
+  {
+    const esp_partition_t* run   = esp_ota_get_running_partition();
+    const esp_partition_t* other = esp_ota_get_next_update_partition(NULL);
+    _otaOtherProven = run && other && otaHealthOtherProven(stored, storedLen, run->address, other->address);
+  }
   OtaResetClass kind = otaHealthBootClass(resetReason, planned, confirmed, proven, pending);
   uint32_t previous = prefs.getUInt("crash_n", 0);
   uint32_t crashes = otaHealthNextCrashStreak(previous, kind);
@@ -467,6 +478,25 @@ static bool clearCrashStreak() {
     return false;
   }
   return true;
+}
+
+// A pending image that never reached the broker goes back to the proven slot. Without
+// a bootable one it stays pending, and the 5 min rule no longer applies to it.
+static void rollbackBrokerNever() {
+  static bool tried = false;
+  if (tried) return;
+  tried = true;
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  if (!running || !rollbackTarget(running)) {
+    Log::kvfe(TAG, "ota.image_rollback_failed reason=no_other_image cause=broker_never");
+    return;
+  }
+  Log::kvfw(TAG, "ota.state_change from=pending to=previous reason=broker_never wait_s=%lu",
+            (unsigned long)(OTA_BROKER_NEVER_MS / 1000));
+  if (!clearCrashStreak()) return;
+  if (esp_ota_mark_app_invalid_rollback_and_reboot() != ESP_OK) {
+    Log::kvfe(TAG, "ota.image_rollback_failed state=pending cause=broker_never");
+  }
 }
 
 void OTAUpdate::rollbackIfCrashLoop() {
@@ -595,7 +625,11 @@ void OTAUpdate::confirmIfHealthy() {
     return;
   }
   if (!_otaStreakKnown) return;
-  if (!otaHealthShouldMark(true, _otaMqttUp, millis(), _otaCrashStreak)) return;
+  if (otaHealthBrokerNeverDue(true, _otaOtherProven, _otaMqttUp, millis())) {
+    rollbackBrokerNever();
+    return;
+  }
+  if (!otaHealthShouldMark(true, _otaMqttUp, millis(), _otaCrashStreak, _otaOtherProven)) return;
   if (!clearCrashStreak()) return;
   if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) {
     Log::warn(TAG, "ota.image_confirm_failed");
@@ -605,6 +639,8 @@ void OTAUpdate::confirmIfHealthy() {
   Log::info(TAG, "ota.state_change from=pending to=valid reason=healthy");
   dropOwnFledRecord();
 }
+
+uint32_t OTAUpdate::confirmGateMs() { return otaHealthConfirmGateMs(_otaOtherProven); }
 
 bool OTAUpdate::awaitingConfirm() {
   if (_otaImageSettled) return false;
@@ -858,7 +894,7 @@ static bool downloadBinaryChunkedCellular(
   // Drop the MQTT session before the download: it would share the link
   // with the chunks and hold a second TLS session's heap. MQTTClient::loop
   // reconnects afterwards; on success the device reboots anyway.
-  MQTTClient::dropSession();
+  MQTTClient::dropSession("ota");
 
   // 256 KB per request: about 2 min at the ~2 KB/s an LTE-M link gives,
   // inside httpsGet's 5 min cap, and each TLS handshake costs ~5 s.
@@ -1096,6 +1132,39 @@ void OTAUpdate::loop() {
 
 // ---------------------------------------------------------------------------
 
+#ifdef ENABLE_OTA_SIG
+static bool sodiumVerify(const uint8_t* pk, const uint8_t* msg, size_t msgLen, const uint8_t* sig) {
+  if (sodium_init() < 0) return false;
+  return crypto_sign_ed25519_verify_detached(sig, msg, msgLen, pk) == 0;
+}
+#endif
+
+OtaSigVerdict OTAUpdate::verifySignature(const OtaSigFields& f, OtaSigResult* why) {
+#ifdef ENABLE_OTA_SIG
+  return otaSigDeviceVerdict(f, OTA_SIG_TARGET, kOtaSigKeys, kOtaSigKeyCount, sodiumVerify,
+                             kOtaSigDevMode, kOtaSigEnforce, why);
+#else
+  if (why) *why = OTA_SIG_OK;
+  return OTA_SIG_UNCHECKED;
+#endif
+}
+
+const char* OTAUpdate::sigMode() {
+#ifdef ENABLE_OTA_SIG
+  return otaSigModeName(kOtaSigKeyCount, kOtaSigEnforce);
+#else
+  return otaSigModeName(0, false);
+#endif
+}
+
+bool OTAUpdate::sigDevMode() {
+#ifdef ENABLE_OTA_SIG
+  return kOtaSigDevMode;
+#else
+  return false;
+#endif
+}
+
 void OTAUpdate::check(const char* manifestOverride, bool force) {
   if (!anyTransportUp()) {
     Log::warn(TAG, "ota.check_skipped reason=no_transport");
@@ -1146,19 +1215,29 @@ void OTAUpdate::check(const char* manifestOverride, bool force) {
   const uint32_t maxAlloc = ESP.getMaxAllocHeap();
   if (otaCheckDropsMqtt(MQTTClient::connected(), maxAlloc)) {
     Log::kvf(TAG, "ota.heap_low action=mqtt_disconnect max_alloc=%u", (unsigned)maxAlloc);
-    MQTTClient::dropSession();
+    MQTTClient::dropSession("ota");
     delay(200);  // let TCP teardown + free mbedtls context
   }
 
   Log::kvf(TAG, "ota.phase_change from=check to=fetch_manifest");
   String remoteVersion, binUrl, sha256;
   size_t binSize = 0;
-  if (!fetchManifest(url, remoteVersion, binUrl, sha256, binSize)) {
+  OtaSigVerdict sigVerdict = OTA_SIG_UNCHECKED;
+  OtaSigResult sigWhy = OTA_SIG_OK;
+  if (!fetchManifest(url, remoteVersion, binUrl, sha256, binSize, sigVerdict, sigWhy)) {
     Log::kvfe(TAG, "ota.phase_change from=fetch_manifest to=idle reason=fetch_failed");
     publishOtaRefusal("manifest-fetch-failed");
     return;
   }
   cfg = Config::get();  // the doc may have been rebuilt during the fetch
+
+  // Checked in fetchManifest, before any download. No config key, allow_insecure or force skips it.
+  if (sigVerdict == OTA_SIG_REFUSED) {
+    Log::kvfe(TAG, "ota.phase_change from=fetch_manifest to=idle reason=sig_refused why=%s",
+              otaSigReason(sigWhy));
+    publishOtaRefusal(otaSigRefusal(sigWhy));
+    return;
+  }
 
   Log::kvf(TAG, "ota.version_check remote=%s local=%s",
            remoteVersion.c_str(), FIRMWARE_VERSION);
@@ -1236,7 +1315,8 @@ void OTAUpdate::check(const char* manifestOverride, bool force) {
   if (haveStatus) MQTTClient::publish(statusTopic, statusPayload);
   delay(100);
 
-  if (applyUpdate(binUrl, sha256, binSize)) {
+  if (applyUpdate(binUrl, sha256, binSize, sigVerdict == OTA_SIG_ACCEPTED,
+                  otaSigObserveImage(sigVerdict, sigWhy))) {
     recordInstalledBuild(remoteVersion.c_str());
     Log::kvf(TAG, "ota.phase_change from=apply to=reboot version=%s", remoteVersion.c_str());
     delay(500);
@@ -1262,10 +1342,13 @@ void OTAUpdate::check(const char* manifestOverride, bool force) {
 // cannot block this task long enough to trip TWDT. Goes through the
 // unified otaHttpGet helper so the same call site works over WiFi or
 // a modem socket.
-bool OTAUpdate::fetchManifest(const char* url,
+// noinline: its JSON and signature buffers are gone before applyUpdate runs.
+__attribute__((noinline)) bool OTAUpdate::fetchManifest(const char* url,
                                String& version, String& binUrl, String& sha256,
-                               size_t& size) {
+                               size_t& size, OtaSigVerdict& sigVerdict, OtaSigResult& sigWhy) {
   size = 0;
+  sigVerdict = OTA_SIG_UNCHECKED;
+  sigWhy = OTA_SIG_OK;
   String body;
   // Cap the manifest at 8 KB - real manifests are ~200 B; anything
   // larger is either a misconfig or a malicious upstream.
@@ -1311,6 +1394,22 @@ bool OTAUpdate::fetchManifest(const char* url,
   binUrl  = u;
   sha256  = s;
   size    = sz;
+  // Verified here so the text buffers leave the stack before the download.
+  OtaSigText sig;
+  memset(&sig, 0, sizeof(sig));
+  otaSigCopyField(sig.alg, sizeof(sig.alg), doc["alg"] | (const char*)nullptr);
+  otaSigCopyField(sig.keyId, sizeof(sig.keyId), doc["key_id"] | (const char*)nullptr);
+  otaSigCopyField(sig.target, sizeof(sig.target), doc["target"] | (const char*)nullptr);
+  otaSigCopyField(sig.sig, sizeof(sig.sig), doc["sig"] | (const char*)nullptr);
+  sig.size = doc["size"].is<uint64_t>() ? doc["size"].as<uint64_t>() : 0;
+  const OtaSigFields f = {sig.alg, sig.keyId, sig.target, v, sig.size, s, sig.sig};
+  sigVerdict = verifySignature(f, &sigWhy);
+  if (sigVerdict == OTA_SIG_ACCEPTED) Log::kvf(TAG, "ota.sig_ok key_id=%s", sig.keyId);
+  if (sigVerdict == OTA_SIG_DEV_UNSIGNED) Log::warn(TAG, "ota.sig_dev_unsigned path=pull");
+  if (sigVerdict == OTA_SIG_OBSERVED) {
+    if (sigWhy == OTA_SIG_OK) Log::kvf(TAG, "ota.sig_observe path=pull why=ok key_id=%s", sig.keyId);
+    else Log::kvfw(TAG, "ota.sig_observe path=pull why=%s", otaSigReason(sigWhy));
+  }
   return true;
 }
 
@@ -1334,7 +1433,7 @@ bool OTAUpdate::fetchManifest(const char* url,
 // can't pre-check "fits in OTA partition"; instead it errors at the
 // first Update.write() past the boundary, which we propagate.
 bool OTAUpdate::applyUpdate(const String& binUrl, const String& expectedSha256,
-                            size_t expectedSize) {
+                            size_t expectedSize, bool exactSize, bool observeSize) {
   // A /ota upload writing Update at the same time would corrupt the slot.
   if (!claimUpdate(OTA_OWNER_PULL)) {
     Log::kvfw(TAG, "ota.phase_change from=download to=idle reason=upload_running");
@@ -1405,8 +1504,9 @@ bool OTAUpdate::applyUpdate(const String& binUrl, const String& expectedSha256,
     Log::error(TAG, "ota.download_failed reason=no_transport");
   }
 
+  // A signed manifest fixes the size: more bytes than signed is a failed download too.
   if (!transportOk || status != 200 || !writeOk || written == 0 ||
-      (expectedSize > 0 && written < expectedSize)) {
+      (expectedSize > 0 && written < expectedSize) || (exactSize && written != expectedSize)) {
     Log::kvfe(TAG, "ota.phase_change from=download to=idle reason=download_failed transport=%d status=%d write_ok=%d bytes=%u expected=%u",
               (int)transportOk, status, (int)writeOk,
               (unsigned)written, (unsigned)expectedSize);
@@ -1415,6 +1515,11 @@ bool OTAUpdate::applyUpdate(const String& binUrl, const String& expectedSha256,
     return false;
   }
 
+  // Observe mode: enforce would refuse a size that is not the signed one. Log it, install anyway.
+  if (observeSize && written != expectedSize) {
+    Log::kvfw(TAG, "ota.sig_observe path=pull why=image_mismatch bytes=%u expected=%u",
+              (unsigned)written, (unsigned)expectedSize);
+  }
   Log::kvf(TAG, "ota.phase_change from=download to=verify bytes=%u", (unsigned)written);
   uint8_t hash[32];
   mbedtls_sha256_finish(&sha_ctx, hash);

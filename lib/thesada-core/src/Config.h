@@ -7,16 +7,11 @@
 #include <FS.h>
 #include "config_mask_policy.h"
 
-// Single-task invariant: every method reads or writes the one _doc with no
-// locking, and ArduinoJson is not thread-safe. Every caller must run on the
-// main loop task: module begin()/loop(), Shell handlers, MQTT callbacks all
-// do today. Do NOT call from an ISR or a secondary FreeRTOS task. A second
-// task reads a copy the main loop refreshes from onChange(), as HttpServer's
-// web snapshot does for the async_tcp handlers.
+// Single-task invariant: _doc has no lock and ArduinoJson is not thread-safe, so main loop only.
+// Never call from an ISR or a second task. That task reads a copy refreshed from onChange().
 class Config {
 public:
-  // Read /config.json into the live doc. A mount failure, a missing file or a
-  // file that is not one JSON object logs and keeps the doc it had.
+  // Read /config.json into the live doc. A mount failure, missing file or non-object keeps it.
   // out: false when the doc was kept.
   static bool load();
   // tmp + rename into /config.json, live doc untouched. Main loop only: every
@@ -31,19 +26,16 @@ public:
   // false on a parse failure, trailing content, a non-object, or a persist
   // failure. Each leaves the live doc and the held boot prefix as they were.
   static bool replace(const char* json);
-  // Run fn on a copy staged from /config.json (the live doc if the file is
-  // missing), write it, then make it live. fn returns false to write nothing.
-  // deferPrefix: a moved topic prefix is written and the old one held until restart.
+  // Run fn on a copy staged from /config.json (live doc if missing), write it, make it live.
+  // fn returns false to write nothing. deferPrefix: hold the old topic prefix until restart.
   static bool edit(const std::function<bool(JsonObject)>& fn, bool deferPrefix = false);
   // As edit, but a corrupt, oversized or non-object file is replaced by a
   // fresh doc plus fn. Setup portal only: every other writer fails closed.
   static bool rescueEdit(const std::function<bool(JsonObject)>& fn);
   // Largest topic prefix the hold can keep without truncating it.
   static constexpr size_t TOPIC_PREFIX_CAP = 128;
-  // Put the boot prefix back in the live doc after a replace. Later edits
-  // still write the prefix that is already on disk.
-  // in: boot prefix, full string. out: false if prefix is null, the disk
-  // value is not a string, or either string does not fit. Unchanged on failure.
+  // Put the boot prefix back in the live doc after a replace. Later edits write the disk prefix.
+  // in: boot prefix. out: false (unchanged) on null, a non-string disk value or no fit.
   static bool holdTopicPrefix(const char* prefix);
   // in: none. out: true while a boot prefix is overlaid on the live doc.
   static bool topicPrefixHeld();

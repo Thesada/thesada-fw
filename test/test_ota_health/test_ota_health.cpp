@@ -500,6 +500,34 @@ void test_one_record_refuses_exactly_one_candidate(void) {
   TEST_ASSERT_EQUAL_INT(1, refused);
 }
 
+// With a proven image behind it, a pending image confirms only on MQTT, and rolls back at 15 min.
+void test_broker_never_rolls_back_with_proven_slot(void) {
+  TEST_ASSERT_TRUE(otaHealthShouldMark(true, false, OTA_HEALTH_MIN_MS, 0, false));
+  TEST_ASSERT_FALSE(otaHealthShouldMark(true, false, OTA_HEALTH_MIN_MS, 0, true));
+  TEST_ASSERT_FALSE(otaHealthShouldMark(true, false, OTA_BROKER_NEVER_MS * 2, 0, true));
+  TEST_ASSERT_TRUE(otaHealthShouldMark(true, true, 1000, 0, true));
+  TEST_ASSERT_FALSE(otaHealthBrokerNeverDue(true, true, false, OTA_BROKER_NEVER_MS - 1));
+  TEST_ASSERT_TRUE(otaHealthBrokerNeverDue(true, true, false, OTA_BROKER_NEVER_MS));
+  TEST_ASSERT_FALSE(otaHealthBrokerNeverDue(true, true, true, OTA_BROKER_NEVER_MS));
+  TEST_ASSERT_FALSE(otaHealthBrokerNeverDue(true, false, false, OTA_BROKER_NEVER_MS));
+  TEST_ASSERT_FALSE(otaHealthBrokerNeverDue(false, true, false, OTA_BROKER_NEVER_MS));
+  TEST_ASSERT_EQUAL_UINT32(OTA_BROKER_NEVER_MS, otaHealthConfirmGateMs(true));
+  TEST_ASSERT_EQUAL_UINT32(OTA_HEALTH_MIN_MS, otaHealthConfirmGateMs(false));
+}
+
+// The proven record names the other slot by address. Its own slot or a short record does not.
+void test_other_slot_proven_by_address(void) {
+  uint8_t sha[32];
+  memset(sha, 0xAB, sizeof(sha));
+  uint8_t id[OTA_IMAGE_ID_LEN];
+  TEST_ASSERT_TRUE(otaHealthImageId(0x210000, sha, id));
+  TEST_ASSERT_TRUE(otaHealthOtherProven(id, sizeof(id), 0x10000, 0x210000));
+  TEST_ASSERT_FALSE(otaHealthOtherProven(id, sizeof(id), 0x210000, 0x10000));
+  TEST_ASSERT_FALSE(otaHealthOtherProven(id, sizeof(id), 0x210000, 0x210000));
+  TEST_ASSERT_FALSE(otaHealthOtherProven(id, sizeof(id) - 1, 0x10000, 0x210000));
+  TEST_ASSERT_FALSE(otaHealthOtherProven(nullptr, 0, 0x10000, 0x210000));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_a_confirmed_image_is_left_alone);
@@ -516,6 +544,8 @@ int main(int, char**) {
   RUN_TEST(test_late_failed_clear_waits_an_hour_from_the_failure);
   RUN_TEST(test_clear_retry_survives_the_millis_wrap);
   RUN_TEST(test_usb_image_is_marked_valid_after_the_settle_hour);
+  RUN_TEST(test_broker_never_rolls_back_with_proven_slot);
+  RUN_TEST(test_other_slot_proven_by_address);
   RUN_TEST(test_failed_usb_mark_retries_an_hour_later);
   RUN_TEST(test_late_failed_usb_mark_waits_an_hour_from_the_failure);
   RUN_TEST(test_restarts_weeks_apart_never_reach_the_limit);

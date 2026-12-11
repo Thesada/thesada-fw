@@ -71,6 +71,8 @@ public:
 
   // mbedTLS error and verify flags of the last failure (0 when none).
   int      lastError() const { return _lastError; }
+  // Where the last open stopped (TlsStage, tls_alloc_policy.h).
+  uint8_t  lastStage() const { return _lastStage; }
   uint32_t verifyFlags() const { return _verifyFlags; }
 
 private:
@@ -96,6 +98,7 @@ private:
   bool         _verified  = false;
   int          _peek      = -1;
   int          _lastError = 0;
+  uint8_t      _lastStage = 0;
   uint32_t     _verifyFlags = 0;
 
   mbedtls_ssl_context      _ssl;
