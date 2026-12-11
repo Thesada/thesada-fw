@@ -1,0 +1,75 @@
+// tls_alloc_policy.h: where mbedTLS allocates. Pure, host-tested in test/test_tls_alloc.
+#pragma once
+#include <stdint.h>
+
+enum TlsAlloc : uint8_t { TLS_ALLOC_INTERNAL = 0, TLS_ALLOC_PSRAM = 1 };
+
+// in: tls.psram present, is a JSON bool, its value. out: wanted, true when absent or bad.
+// *bad is set when the key holds anything but a bool, so the boot log can name it.
+inline bool tlsPsramWant(bool present, bool isBool, bool value, bool* bad) {
+  const bool wrong = present && !isBool;
+  if (bad) *bad = wrong;
+  return (present && isBool) ? value : true;
+}
+
+// in: tls.psram config (absent reads as true), PSRAM found at boot. out: allocator, reason for the log.
+inline TlsAlloc tlsAllocMode(bool want, bool psramFound, const char** reason) {
+  const char* r = "config";
+  TlsAlloc    m = TLS_ALLOC_PSRAM;
+  if (!want) {
+    r = "config_off";
+    m = TLS_ALLOC_INTERNAL;
+  } else if (!psramFound) {
+    r = "no_psram";
+    m = TLS_ALLOC_INTERNAL;
+  }
+  if (reason) *reason = r;
+  return m;
+}
+
+// Where a TLS session stopped. Set by TlsClient on every open.
+enum TlsStage : uint8_t {
+  TLS_STAGE_NONE = 0, TLS_STAGE_SETUP, TLS_STAGE_DIAL, TLS_STAGE_HANDSHAKE, TLS_STAGE_OK
+};
+
+// mbedTLS codes a PSRAM allocator can cause: out of memory, or a corrupted record.
+// Network, verify and alert codes stay out, so a slow link or a bad cert never trips the heal.
+inline bool tlsErrorFromAlloc(int rc) {
+  switch (rc) {
+    case -0x7F00:  // SSL_ALLOC_FAILED
+    case -0x0010:  // MPI_ALLOC_FAILED
+    case -0x2880:  // X509_ALLOC_FAILED
+    case -0x3F80:  // PK_ALLOC_FAILED
+    case -0x4D80:  // ECP_ALLOC_FAILED
+    case -0x7180:  // SSL_INVALID_MAC
+    case -0x0012:  // GCM_AUTH_FAILED
+      return true;
+    default:
+      return false;
+  }
+}
+
+// in: stage the open stopped at, its mbedTLS code. out: counts toward the heal.
+inline bool tlsHealCounts(uint8_t stage, int rc) {
+  return (stage == TLS_STAGE_SETUP || stage == TLS_STAGE_HANDSHAKE) && tlsErrorFromAlloc(rc);
+}
+
+static constexpr uint8_t TLS_HEAL_FAILS = 3;
+static constexpr uint8_t TLS_HEAL_BOOTS = 2;
+
+// Counted failures and the boots they span since the last good handshake. Kept in NVS.
+struct TlsHealState {
+  uint8_t fails;
+  uint8_t boots;
+};
+
+enum TlsHealAction : uint8_t { TLS_HEAL_NONE = 0, TLS_HEAL_RESTART, TLS_HEAL_PSRAM_OFF };
+
+// One counted failure. in/out: state. in: first counted failure this boot.
+// out: restart for a second boot, then turn PSRAM off once a second boot fails too.
+inline TlsHealAction tlsHealOnFailure(TlsHealState& s, bool firstThisBoot) {
+  if (s.fails < 255) s.fails++;
+  if (firstThisBoot && s.boots < 255) s.boots++;
+  if (s.fails < TLS_HEAL_FAILS) return TLS_HEAL_NONE;
+  return s.boots >= TLS_HEAL_BOOTS ? TLS_HEAL_PSRAM_OFF : TLS_HEAL_RESTART;
+}

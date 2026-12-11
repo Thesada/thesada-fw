@@ -1,9 +1,9 @@
 // thesada-fw - Shell.h
 // Interactive CLI shell shared by the serial and WebSocket transports.
-//
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include "psram_static.h"
 #include <Arduino.h>
 #include <functional>
 #include "shell_mode_policy.h"
@@ -50,78 +50,51 @@ public:
   // Shell::begin() by MQTTClient::begin(), so it cannot live in begin().
   static ShellMode mode();
 
-  // Run a command line synchronously on the caller's task. Callers in a
-  // non-main context (AsyncTCP, PubSubClient callback) MUST use enqueue()
-  // instead: running here from those task stacks risks overflow on commands
-  // that touch fs / MQTT / TLS. One console line may run while a command
-  // blocks (SHELL_NEST_MAX); a deeper one is refused.
-  // in: command line, output callback.
-  // out: Failed on a refused line, an unknown command or a handler fail().
+  // Run a line on the caller's task. AsyncTCP and PubSubClient callbacks MUST enqueue() (stack).
+  // One console line may nest while a command blocks (SHELL_NEST_MAX). out: Failed on refusal or fail().
   static ShellResult execute(const char* line, const ShellOutput& out);
 
-  // Print msg and mark the running command failed, so the transport replies
-  // ok:false. Outside execute() it only prints.
-  // in: output callback, message. out: none.
+  // Print msg and mark the running command failed (transport replies ok:false).
+  // Outside execute() it only prints. in: output callback, message. out: none.
   static void fail(const ShellOutput& out, const char* msg);
 
-  // Stage a command for the main-loop drain. false if the ring is full (caller
-  // surfaces "shell busy") or the line does not fit DEFERRED_LINE_LEN, which is
-  // refused, never clipped. sink fires once per output line during execute().
-  // Safe from any task; copies happen under a brief critical section.
-  // in: command, output sink. out: true if accepted, false if full or too long.
+  // Stage a line for the main-loop drain, from any task. Too long for DEFERRED_LINE_LEN is refused,
+  // never clipped. sink fires per output line. out: false if the ring is full ("shell busy") or too long.
   static bool enqueue(const char* line, ShellOutput sink);
 
-  // Stage an arbitrary callable for the main-loop drain - for transports whose
-  // payload is not a parseable command line (binary frames, multi-field
-  // protocol). The callable owns its captured state. Backpressure as enqueue().
-  // in: callable. out: true if accepted, false if ring full.
+  // Stage a callable for the main-loop drain, for payloads that are not a command line.
+  // The callable owns its captures. in: callable. out: false if the ring is full.
   static bool enqueueDeferred(DeferredFn fn);
 
-  // Drain at most one staged command on the caller's (main-loop) task, so it
-  // runs with full stack rather than an async/network callback stack. One per
-  // call so a long command does not starve other periodic work.
-  // in: none. out: none.
+  // Drain at most one staged command on the main-loop task (full stack), one per call so a long
+  // command does not starve other work. in: none. out: none.
   static void loop();
 
-  // Register a command (name, one-line help, handler). restFrom > 0 hands the
-  // handler argv[restFrom] as the rest of the line, inner whitespace intact.
+  // Register a command. restFrom > 0 hands the handler argv[restFrom] as the raw rest of the line.
   static void registerCommand(const char* name, const char* help, ShellCommand handler,
                               int restFrom = 0);
 
-  // Map a mount prefix to a filesystem; modules with their own storage call
-  // this after a successful mount. fs.* routes by leading path segment, with
-  // LittleFS the default for unmatched paths. Prefix must start with '/' and
-  // not end with '/' - e.g. "/sd" routes "/sd/log" to that FS as "/log".
-  // in: prefix, fs pointer. out: true if registered, false if table full.
+  // Map a mount prefix (leading '/', no trailing '/') to a filesystem. "/sd" routes "/sd/log" there as
+  // "/log", unmatched paths go to LittleFS. in: prefix, fs. out: false if the table is full.
   static bool registerFS(const char* prefix, fs::FS* fs);
 
-  // registerFS for mounts that can report disk usage. fs::FS exposes no
-  // totalBytes/usedBytes (subclass-specific), so the module passes wrappers;
-  // nullptr behaves like the 2-arg form. fs.df prints a line per mount that
-  // advertises both.
-  // in: prefix, fs pointer, used-bytes fn, total-bytes fn. out: true if registered.
+  // registerFS plus df wrappers, since fs::FS has no byte counts. nullptr acts as the 2-arg form.
+  // in: prefix, fs, used-bytes fn, total-bytes fn. out: true if registered.
   static bool registerFS(const char* prefix, fs::FS* fs, FSDfFn dfUsed, FSDfFn dfTotal);
 
-  // Print one `[MOUNT] <prefix>` line per registered mount; bare `fs.ls`
-  // appends these so an operator sees volumes without knowing prefixes.
+  // Print one `[MOUNT] <prefix>` line per registered mount (bare `fs.ls` appends these).
   // in: output callback. out: none.
   static void listMounts(const ShellOutput& out);
 
-  // Print a df line per mount carrying dfUsed/dfTotal. Member fn so it can
-  // reach the private FSMount registry a free command handler cannot.
+  // Print a df line per mount with dfUsed/dfTotal. A member so it reaches the private registry.
   // in: output callback. out: none.
   static void printRegisteredDf(const ShellOutput& out);
 
-  // Resolve a path to its backing filesystem. LittleFS for any unmatched path;
-  // never nullptr.
-  // in: absolute path. out: filesystem pointer.
+  // in: absolute path. out: backing filesystem, LittleFS for unmatched paths, never nullptr.
   static fs::FS* resolveFS(const char* path);
 
-  // Strip a registered mount prefix so the underlying FS sees a root-relative
-  // path; unmatched paths are returned unchanged. Exact "/sd" maps to "/".
-  // The non-root case returns a pointer into the input buffer; "/" is a
-  // literal, so the caller must NOT modify the returned pointer.
-  // in: absolute path. out: path relative to the resolved FS root.
+  // Strip a registered mount prefix (exact "/sd" maps to "/"), unmatched paths unchanged.
+  // The result may point into the input or a literal: never modify it. in: absolute path. out: FS path.
   static const char* stripPrefix(const char* path);
 
   // in: onDisk non-null. Writes or appends len bytes, then reads the size back (littlefs commits in close()).
@@ -129,8 +102,7 @@ public:
   static FsWrite writeChecked(fs::FS* fs, const char* path, bool append,
                               const uint8_t* data, size_t len, size_t* onDisk);
 
-  // fs.write / fs.append on every transport. The live config file is written
-  // whole through Config::writeRaw (tmp + rename), never in place.
+  // fs.write / fs.append on every transport. The live config file goes whole through Config::writeRaw.
   // in: as writeChecked. out: as writeChecked, or a CONFIG_ refusal.
   static FsWrite writeRouted(fs::FS* fs, const char* path, bool append,
                              const uint8_t* data, size_t len, size_t* onDisk);
@@ -138,36 +110,24 @@ public:
   // in: a writeRouted result. out: the reply line for a refusal, else nullptr.
   static const char* fsWriteRefusal(FsWrite w);
 
-  // Validate an externally-supplied FS path before any LittleFS call. Every
-  // transport that accepts a path (HTTP, Shell over serial / WS / MQTT CLI,
-  // future BLE) MUST run it through this - single-source so tightening the
-  // policy touches one place.
-  // Policy: reject empty; require leading '/' (all callers emit absolute
-  // paths); reject ".." (traversal); reject "//" (normaliser-escape).
-  // in: null-terminated path. out: true if safe to pass to FS.
+  // Single policy every path-taking transport MUST call before any FS call: reject empty, no leading '/',
+  // ".." and "//". in: null-terminated path. out: true if safe to pass to FS.
   static bool pathSafe(const char* path);
 
-  // Print every registered command name. Backs tab-completion / help listing.
-  // in: output callback. out: none.
+  // Print every registered command name. in: output callback. out: none.
   static void listCommands(const ShellOutput& out);
 
-  // Help output: empty / nullptr filter prints category buckets plus ungrouped
-  // commands; a filter (e.g. "cell") prints every matching command with its
-  // help. Groups on the first '.' of dotted names.
-  // in: filter, output callback. out: none.
+  // Empty filter prints category buckets (first '.' of the name) plus ungrouped commands, a filter
+  // like "cell" prints each match with its help. in: filter, output callback. out: none.
   static void printHelp(const char* filter, const ShellOutput& out);
 
-  // Read Serial and execute newline-terminated lines. The console buffer is a
-  // shared singleton (USB-CDC / UART0), so this is safe to call from
-  // main.loop() and from blocking inner loops that must keep the shell live
-  // (e.g. cellular connect polling). Only the task that ran begin() pumps.
-  // A call from any other task returns at once.
+  // Read Serial and run complete lines. Safe from main loop and blocking inner loops (cellular connect).
+  // Only the task that ran begin() pumps, any other returns at once.
   static void pumpConsole();
 
   static constexpr int MAX_COMMANDS = 60;
 
-  // Deferred-ring depth. 4 covers concurrent serial + WS + MQTT CLI bursts;
-  // bump if "shell busy" shows up in normal use.
+  // Deferred-ring depth for serial + WS + MQTT CLI bursts. Raise if "shell busy" shows up in normal use.
   static constexpr int DEFERRED_RING_SIZE = 4;
   static constexpr int DEFERRED_LINE_LEN  = 256;
 
@@ -177,7 +137,7 @@ private:
   static ShellEntry _commands[MAX_COMMANDS];
   static int _commandCount;
   // One parse buffer and fail flag per nesting level (shellParseSlot).
-  static char _parseBuf[SHELL_NEST_MAX][SHELL_LINE_MAX];
+  static PsramArray<char[SHELL_LINE_MAX], SHELL_NEST_MAX> _parseBuf;
   static bool _failed[SHELL_NEST_MAX];
   static int  _depth;
 
@@ -193,9 +153,8 @@ private:
   static FSMount _fsMounts[FS_MOUNTS_MAX];
   static int     _fsMountCount;
 
-  // Deferred-execution ring. `active` marks a slot in use (set on enqueue,
-  // cleared after drain). Guarded by a brief portMUX so the indices and flags
-  // stay consistent against AsyncTCP / PubSubClient-thread enqueues.
+  // Deferred ring. `active` marks a slot in use. A brief portMUX keeps indices and flags consistent
+  // against AsyncTCP and PubSubClient enqueues.
   enum class SlotMode : uint8_t { Empty, Shell, Handler };
 
   struct DeferredSlot {

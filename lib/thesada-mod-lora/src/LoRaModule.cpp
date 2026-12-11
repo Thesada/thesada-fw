@@ -28,7 +28,6 @@ static const char* TAG = "LoRa";
 #define LORA_BUSY 48
 #define LORA_RXEN 14
 #define LORA_TXEN 16
-#define LORA_TCXO_V 1.6f
 
 // Read config, bring up the radio, register shell commands.
 void LoRaModule::begin() {
@@ -59,7 +58,7 @@ void LoRaModule::begin() {
 
   int st = _radio.begin(LORA_NSS, LORA_SCK, LORA_MISO, LORA_MOSI,
                         LORA_NRST, LORA_BUSY, LORA_RXEN, LORA_TXEN,
-                        _freq, _bw, _sf, _cr, _syncWord, _power, _preamble, LORA_TCXO_V);
+                        _freq, _bw, _sf, _cr, _syncWord, _power, _preamble);
   if (st == LoRaRadio::ERR_NO_MODULE) {
     Log::kvfe(TAG, "lora.init_failed reason=no_module");
     return;

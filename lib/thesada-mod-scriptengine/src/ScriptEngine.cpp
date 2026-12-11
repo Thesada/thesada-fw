@@ -39,8 +39,10 @@
 #include <Watchdog.h>
 #include <boot_wait_policy.h>
 #include <lua_timer_policy.h>
+#include <lua_mem_policy.h>
 
 #include <esp_timer.h>
+#include <esp_heap_caps.h>
 
 #include <LittleFS.h>
 #include <WiFi.h>
@@ -416,16 +418,48 @@ static const luaL_Reg jsonLib[] = {
 // State management
 // ---------------------------------------------------------------------------
 
+// PSRAM first, internal when it is full, under LUA_MEM_CAP. On failure the old block stays.
+static LuaMem s_luaMem = {0, 0, 0};
+static void* luaPsramAlloc(void* ud, void* ptr, size_t osize, size_t nsize) {
+  LuaMem& m = *static_cast<LuaMem*>(ud);
+  const size_t oldSize = luaMemOld(ptr, osize);
+  if (nsize == 0) {
+    free(ptr);
+    luaMemBook(m, oldSize, 0);
+    return nullptr;
+  }
+  if (!luaMemFits(m, oldSize, nsize, LUA_MEM_CAP)) {
+    // First refusal per state logs at once, the total comes when the state closes.
+    if (m.capHits++ == 0) Log::kvfw(TAG, "script.mem_cap used=%u want=%u", (unsigned)m.used, (unsigned)nsize);
+    return nullptr;
+  }
+  void* p = heap_caps_realloc(ptr, nsize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!p) p = realloc(ptr, nsize);
+  // Lua needs a shrink to succeed: keep the old block.
+  if (!p) return (ptr && nsize <= osize) ? ptr : nullptr;
+  luaMemBook(m, oldSize, nsize);
+  return p;
+}
+
+// Unprotected error outside any pcall: log it, then Lua aborts.
+static int luaPanic(lua_State* L) {
+  const char* msg = lua_tostring(L, -1);
+  Log::kvf(TAG, "script.panic msg=\"%s\" mem_used=%u", msg ? msg : "?", (unsigned)s_luaMem.used);
+  return 0;
+}
+
 // Create a fresh Lua state and register all native bindings
 void ScriptEngine::createState() {
   // Clear pending timers from previous state.
   for (int i = 0; i < MAX_TIMERS; i++) _timers[i].callbackRef = LUA_NOREF;
 
-  gL = luaL_newstate();
+  s_luaMem = {0, 0, 0};
+  gL = lua_newstate(luaPsramAlloc, &s_luaMem);
   if (!gL) {
     Log::error(TAG, "script.state_create_failed reason=oom");
     return;
   }
+  lua_atpanic(gL, luaPanic);
   // Before any coroutine exists, so every thread inherits it.
   luaBudgetInstall(gL, &_budget);
 
@@ -453,6 +487,10 @@ void ScriptEngine::createState() {
 // Close and free the current Lua state
 void ScriptEngine::destroyState() {
   if (gL) {
+    if (s_luaMem.capHits || s_luaMem.drift) {
+      Log::kvfw(TAG, "script.mem_cap hits=%lu drift=%lu cap=%u", (unsigned long)s_luaMem.capHits,
+                (unsigned long)s_luaMem.drift, LUA_MEM_CAP);
+    }
     lua_close(gL);
     gL = nullptr;
     Log::info(TAG, "script.state_destroyed");

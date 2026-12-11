@@ -39,6 +39,10 @@ void SleepManager::begin() {
 
   JsonObject cfg = Config::get();
   _enabled = cfg["sleep"]["enabled"] | false;
+  // A dropSession left "online" without a will: wake until MQTT is back to say "sleeping".
+  if (_enabled && !addHold([]() { return MQTTClient::rejoinOwed(); })) {
+    Log::warn(TAG, "sleep.hold_refused owner=mqtt_rejoin");
+  }
 
   // Register sleep shell command
   Shell::registerCommand("sleep", "Sleep config, boot count",
@@ -112,10 +116,10 @@ bool SleepManager::heldByModule() {
 bool SleepManager::heldForOta() {
   static bool heldLogged = false;
   bool pending = false;
-  if (sleepHeldForOtaNow<OTAUpdate>(millis(), OTA_HEALTH_MIN_MS, pending)) {
+  if (sleepHeldForOtaNow<OTAUpdate>(millis(), OTAUpdate::confirmGateMs(), pending)) {
     if (!heldLogged) {
       Log::kvf(TAG, "sleep.state_change from=awake to=held reason=ota_pending max_uptime_s=%lu",
-               (unsigned long)((OTA_HEALTH_MIN_MS + SLEEP_OTA_GRACE_MS) / 1000));
+               (unsigned long)((OTAUpdate::confirmGateMs() + SLEEP_OTA_GRACE_MS) / 1000));
       heldLogged = true;
     }
     return true;

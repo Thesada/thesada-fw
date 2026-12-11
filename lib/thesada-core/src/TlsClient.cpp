@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "TlsClient.h"
+#include "tls_alloc_policy.h"
 #include "Log.h"
 #include "tls_policy.h"
 #include <mbedtls/net_sockets.h>
@@ -126,6 +127,7 @@ int TlsClient::openSession(const char* hostname, bool dialByName, const char* ho
                            IPAddress ip, uint16_t port) {
   stop();
   _lastError   = 0;
+  _lastStage   = TLS_STAGE_SETUP;
   _verifyFlags = 0;
   _verified    = false;
 
@@ -152,6 +154,7 @@ int TlsClient::openSession(const char* hostname, bool dialByName, const char* ho
   }
 
   esp_task_wdt_reset();
+  _lastStage = TLS_STAGE_DIAL;
   int dialed = dialByName ? _transport->connect(host, port) : _transport->connect(ip, port);
   esp_task_wdt_reset();
   if (!dialed) {
@@ -161,6 +164,7 @@ int TlsClient::openSession(const char* hostname, bool dialByName, const char* ho
     return 0;
   }
 
+  _lastStage  = TLS_STAGE_HANDSHAKE;
   uint32_t t0 = millis();
   int rc;
   do {
@@ -194,6 +198,7 @@ int TlsClient::openSession(const char* hostname, bool dialByName, const char* ho
   }
 
   _connected = true;
+  _lastStage = TLS_STAGE_OK;
   _verified  = _caPem != nullptr;
   Log::kvf(TAG, "tls.handshake_ok host=%s ms=%lu verified=%d mtls=%d cipher=%s",
            hostname ? hostname : "", (unsigned long)(millis() - t0), _verified ? 1 : 0,

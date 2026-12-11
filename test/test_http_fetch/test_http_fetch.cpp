@@ -184,6 +184,10 @@ void test_tls_yield_plan(void) {
   TEST_ASSERT_EQUAL(TLS_YIELD_DROP, tlsHeapYieldPlan(true, TLS_SECOND_SESSION_MIN_ALLOC - 1, false));
   TEST_ASSERT_EQUAL(TLS_YIELD_NONE, tlsHeapYieldPlan(true, TLS_SECOND_SESSION_MIN_ALLOC, false));
   TEST_ASSERT_EQUAL(TLS_YIELD_NONE, tlsHeapYieldPlan(true, 1000, true));
+  // mbedTLS on PSRAM: no drop and no hold while PSRAM has room.
+  TEST_ASSERT_EQUAL(TLS_YIELD_NONE, tlsHeapYieldPlan(true, 1000, false, TLS_SECOND_SESSION_MIN_ALLOC));
+  TEST_ASSERT_EQUAL(TLS_YIELD_NONE, tlsHeapYieldPlan(false, 1000, false, 8000000));
+  TEST_ASSERT_EQUAL(TLS_YIELD_DROP, tlsHeapYieldPlan(true, 1000, false, TLS_SECOND_SESSION_MIN_ALLOC - 1));
 }
 
 // A pinned hold outlasts its timer: an abandoned fetch still owns its TLS.
@@ -192,6 +196,30 @@ void test_tls_reconnect_held_by_pin(void) {
   TEST_ASSERT_TRUE(tlsReconnectHeld(1, 1000, 1000, 0));
   TEST_ASSERT_TRUE(tlsReconnectHeld(0, 1200, 1000, 500));
   TEST_ASSERT_FALSE(tlsReconnectHeld(0, 5000, 1000, 500));
+}
+
+// A pinned session holds a Telegram item, but not past the wait bound, and a gap restarts the wait.
+void test_tls_pin_wait_is_bounded(void) {
+  TlsPinWait w = {};
+  TEST_ASSERT_EQUAL(TLS_PIN_RUN, tlsPinWaitStep(w, false, 0));
+  TEST_ASSERT_EQUAL(TLS_PIN_WAIT_START, tlsPinWaitStep(w, true, 1000));
+  TEST_ASSERT_EQUAL(TLS_PIN_WAIT, tlsPinWaitStep(w, true, 1000 + TLS_PIN_WAIT_MS - 1));
+  TEST_ASSERT_EQUAL(TLS_PIN_EXPIRED, tlsPinWaitStep(w, true, 1000 + TLS_PIN_WAIT_MS));
+  TEST_ASSERT_FALSE(w.waiting);
+  // The next item after an expiry waits afresh.
+  TEST_ASSERT_EQUAL(TLS_PIN_WAIT_START, tlsPinWaitStep(w, true, 70000));
+  // An unpinned pass ends the wait, a later pin starts a new one.
+  TEST_ASSERT_EQUAL(TLS_PIN_RUN, tlsPinWaitStep(w, false, 80000));
+  TEST_ASSERT_EQUAL(TLS_PIN_WAIT_START, tlsPinWaitStep(w, true, 200000));
+  TEST_ASSERT_EQUAL(TLS_PIN_WAIT, tlsPinWaitStep(w, true, 200000 + TLS_PIN_WAIT_MS - 1));
+}
+
+// Sleep holds for a rejoin after a planned drop, bounded.
+void test_rejoin_owed_is_bounded(void) {
+  TEST_ASSERT_TRUE(mqttRejoinOwed(true, 0));
+  TEST_ASSERT_TRUE(mqttRejoinOwed(true, MQTT_REJOIN_HOLD_MS - 1));
+  TEST_ASSERT_FALSE(mqttRejoinOwed(true, MQTT_REJOIN_HOLD_MS));
+  TEST_ASSERT_FALSE(mqttRejoinOwed(false, 0));
 }
 
 // A Transfer-Encoding other than identity is framing the cellular reader cannot strip.
@@ -304,6 +332,8 @@ int main(int, char**) {
   RUN_TEST(test_tls_hold_ends_after_its_span);
   RUN_TEST(test_tls_yield_plan);
   RUN_TEST(test_tls_reconnect_held_by_pin);
+  RUN_TEST(test_tls_pin_wait_is_bounded);
+  RUN_TEST(test_rejoin_owed_is_bounded);
   RUN_TEST(test_transfer_encoding_header_is_refused);
   RUN_TEST(test_transfer_encoding_truncated_is_refused);
   RUN_TEST(test_claim_in_a_job_lives_as_long_as_the_job);

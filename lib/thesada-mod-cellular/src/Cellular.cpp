@@ -3,6 +3,7 @@
 // TLS and MQTT run on the ESP32 (TlsClient, MQTTClient) over those sockets.
 // SPDX-License-Identifier: GPL-3.0-only
 
+#include "psram_static.h"
 #include <thesada_config.h>
 #ifdef ENABLE_CELLULAR
 
@@ -307,14 +308,22 @@ class ModemClient : public Client {
 };
 
 // Constructed in place: a copy would leave sockets[mux] on the temporary.
-static ModemClient  s_sock0(modem, 0);
-static ModemClient  s_sock1(modem, 1);
-static ModemClient* const s_sockets[Cellular::TCP_SLOTS] = { &s_sock0, &s_sock1 };
+struct SocketPair {
+  ModemClient s0{modem, 0};
+  ModemClient s1{modem, 1};
+  ModemClient* at(uint8_t i) { return i ? &s1 : &s0; }
+};
+static_assert(Cellular::TCP_SLOTS == 2, "SocketPair holds two sockets");
+// In PSRAM. CellularModule::begin makes it on the loop task: a second construction would
+// re-register its sockets with the modem, so two first uses must never race.
+static PsramStatic<SocketPair> s_sockets;
+
+void Cellular::makeSockets() { s_sockets.get(); }
 
 // Raw readers (cellAT, the +CDNSGIP and +CNTP waits) pass every line here.
 static void noteSocketUrc(const char* line) {
   const CellUrc u = cellSocketUrc(line, Cellular::TCP_SLOTS);
-  if (u.kind != CELL_URC_NONE) s_sockets[u.mux]->urc(u.kind);
+  if (u.kind != CELL_URC_NONE) s_sockets->at(u.mux)->urc(u.kind);
 }
 
 // Read lines until one holds prefix. Caller holds the bus.
@@ -376,7 +385,7 @@ static std::atomic<uint8_t> s_recoverQueued{CELL_RECOVER_NONE};
 static void socketRecoverRun(uint8_t step) {
   if (step == CELL_RECOVER_RECYCLE) {
     Log::kvfw(TAG, "cellular.socket_recover action=bearer_recycle");
-    for (ModemClient* sk : s_sockets) sk->forget();
+    for (uint8_t i = 0; i < Cellular::TCP_SLOTS; i++) s_sockets->at(i)->forget();
     modem.sendAT("+CNACT=0,0");
     waitChunked(10000UL);
     modem.sendAT("+CNACT=0,1");
@@ -464,7 +473,7 @@ bool Cellular::hardReset() {
   _started    = false;
   s_recoverQueued.store(CELL_RECOVER_NONE);
   // The power cycle closed every socket without a +CASTATE URC.
-  for (ModemClient* s : s_sockets) s->forget();
+  for (uint8_t i = 0; i < Cellular::TCP_SLOTS; i++) s_sockets->at(i)->forget();
   return ok;
 }
 
@@ -975,7 +984,7 @@ void Cellular::loop() {
     // phase per loop under its deadline, so nothing here blocks.
     Log::kvfw(TAG, "cellular.link.state_change from=up to=down reason=network_lost");
     s_linkUp = false;
-    for (ModemClient* sk : s_sockets) sk->forget();
+    for (uint8_t i = 0; i < Cellular::TCP_SLOTS; i++) s_sockets->at(i)->forget();
     _started = false;
     return;
   }
@@ -998,7 +1007,7 @@ bool Cellular::connected() {
 // Plain TCP socket on the modem for TLS to ride on. Slot 0 carries the
 // MQTT session, slot 1 HTTPS (OTA, net.http).
 Client* Cellular::tcpClient(uint8_t slot) {
-  return slot < TCP_SLOTS ? s_sockets[slot] : nullptr;
+  return slot < TCP_SLOTS ? s_sockets->at(slot) : nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -1414,7 +1423,7 @@ void Cellular::dataLinkDown() {
     Log::warn(TAG, "cellular.data_link_down_skipped reason=at_bus_stuck");
     return;
   }
-  for (ModemClient* sk : s_sockets) sk->stop();
+  for (uint8_t i = 0; i < Cellular::TCP_SLOTS; i++) s_sockets->at(i)->stop();
   modem.sendAT("+CNACT=0,0");
   modem.waitResponse(5000UL);
   _started = false;

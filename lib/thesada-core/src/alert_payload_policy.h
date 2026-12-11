@@ -5,6 +5,13 @@
 #include <stddef.h>
 #include <string.h>
 
+// in: caller's severity, may be null. out: "info", "warn" or "crit", anything else is "warn".
+inline const char* alertSeverity(const char* s) {
+  if (s && strcmp(s, "info") == 0) return "info";
+  if (s && strcmp(s, "crit") == 0) return "crit";
+  return "warn";
+}
+
 // Bytes one character takes inside a JSON string, as ArduinoJson 7 writes it.
 // It writes other control bytes raw, so alertScrubControls() runs first.
 inline size_t alertJsonCharLen(unsigned char c) {
