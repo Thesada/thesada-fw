@@ -6,7 +6,7 @@
 
 | Failure | Detection | Recovery |
 |---------|-----------|----------|
-| Handshake out of internal heap beside the MQTT session | `telegram.send_failed status=-1 tls_err=-32512`, `status/telegram` `reason=tls` | From 26.12.4 a send closes the MQTT session first (`yieldTlsHeap`), unless `tls.psram` is on and PSRAM has a 40000 B block, and MQTT reconnects after the item, chats and webhook, up to 28 s per POST. The first failed send after boot or after a good one raises crit `telegram_failed` |
+| Handshake out of internal heap beside the MQTT session | `telegram.send_failed status=-1 tls_err=-32512`, `status/telegram` `reason=tls` | From 26.12.4 a send closes the MQTT session first (`yieldTlsHeap`) only when the largest internal heap block is under 40000 B, with `tls.psram` on or off. With `tls.psram` on and a 40000 B PSRAM block it never closes it. After a close MQTT reconnects after the item, chats and webhook, up to 28 s per POST. The first failed send after boot or after a good one raises crit `telegram_failed` |
 | Bot token rotated / invalid (401/404) | `telegram.send_failed status=401`, `status/telegram` `ok:false reason=http`, crit `telegram_failed` once | Fix the token (runbook). The app alert still arrives |
 | TCP connect to api.telegram.org fails, or the handshake runs past 8 s (site uplink) | `status/telegram` `reason=tls tls_err=-1` | No retry. The next alert tries again. The app alert is not affected |
 | Telegram chain moves to a root the board does not hold | `status/telegram` `reason=tls tls_err=-9984` (`-0x2700`, verify failed) | Upload the new root as `/telegram-ca.crt` and restart |
@@ -29,7 +29,7 @@
 
 ## Gaps
 
-- **No Telegram retry.** A failed send stays failed. `status/telegram` and one crit `telegram_failed` per break show it, from 26.12.4. Webhook failures are still log-only.
+- **No Telegram retry.** A failed send stays failed. `status/telegram` and one crit `telegram_failed` per break show it, from 26.12.4. A send dropped at `queue_full` never reaches that point: it logs only `telegram.send_skipped reason=queue_full`, with no `status/telegram` update and no `telegram_failed`. Webhook failures are still log-only.
 - **Webhook path uses `setInsecure()`** (`:92`) - unauthenticated TLS, MITM-exposed. Documented as intentional (may be self-signed/internal) but worth an explicit trust note.
 - **Alert payload > 256 B silently truncated** into `char payload[256]` (`MQTTClient.cpp:371`).
 - **No end-to-end delivery guarantee to the app.** QoS 0, publish return unchecked (`:874`, `:1957`); fire-and-forget, no app-level ack.

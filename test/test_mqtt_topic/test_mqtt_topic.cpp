@@ -239,6 +239,16 @@ void test_ota_status_topic_match(void) {
   TEST_ASSERT_FALSE(mqttTopicIsOtaStatus(nullptr));
 }
 
+// The extra heap stats go out at once with pacing off. With pacing on they never join a
+// queue that already holds messages, so a queued alert is not pushed out of the ring.
+void test_heap_extras_skip_only_a_paced_busy_queue(void) {
+  TEST_ASSERT_FALSE(mqttHeapExtrasSkip(0, 0));
+  TEST_ASSERT_FALSE(mqttHeapExtrasSkip(0, 5));
+  TEST_ASSERT_FALSE(mqttHeapExtrasSkip(30000, 0));
+  TEST_ASSERT_TRUE(mqttHeapExtrasSkip(30000, 1));
+  TEST_ASSERT_TRUE(mqttHeapExtrasSkip(1000, 8));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_alert_topic_match);
@@ -257,5 +267,6 @@ int main(int, char**) {
   RUN_TEST(test_broker_host_null_arguments);
   RUN_TEST(test_ha_legacy_uid_matches_the_clipped_release_uid);
   RUN_TEST(test_ha_legacy_uid_null_arguments);
+  RUN_TEST(test_heap_extras_skip_only_a_paced_busy_queue);
   return UNITY_END();
 }

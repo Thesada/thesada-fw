@@ -16,7 +16,8 @@ public:
   static void note(const TlsClient& c);
 
 private:
-  static void save();
+  // out: true when both counters were stored.
+  static bool save();
   static void psramOff(const char* why);
   static TlsAlloc     _mode;
   static TlsHealState _state;

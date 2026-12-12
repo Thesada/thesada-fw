@@ -285,14 +285,15 @@ and libsodium's `crypto_sign_ed25519_verify_detached`.
   an upload needs no new header.
 - Key list set without `-DOTA_SIG_ENFORCE` (rollout step 2, observe):
   `otaSigDeviceVerdict` (through `otaSigApplyMode`) turns `ACCEPTED` and `REFUSED` into `OBSERVED`. Both
-  paths run the full check, log `ota.sig_observe path=pull why=` or
-  `path=upload why=` with the reason, check the image bytes against the signed
-  image and log `why=image_mismatch` (upload: size or sha256, pull: a longer
+  paths run the full check and log `ota.sig_observe path=pull why=` or
+  `path=upload why=` with the reason. Only a signature that checks out
+  (`OTA_SIG_OK`, `otaSigObserveImage`) goes on to the image compare: the image
+  bytes against the signed image, logging `why=image_mismatch` (upload: size or sha256, pull: a longer
   image only, since a short image or a bad sha256 aborts as on a key-free
-  build), and install as on a key-free build. MQTT `info` shows `"ota_sig":"observe"`.
+  build). Both paths then install as on a key-free build. MQTT `info` shows `"ota_sig":"observe"`.
 - `-DOTA_SIG_ENFORCE` (rollout step 3) keeps the verdict, so the rules below
   apply. `ota_sig_keys.h` refuses to compile it without
-  `OTA_SIG_KEYS_FILE`. MQTT `info` shows `"ota_sig":"enforce"`.
+  `OTA_SIG_KEYS_FILE`, or with an empty key table. MQTT `info` shows `"ota_sig":"enforce"`.
 - Key list set and enforcing: the pull path checks the manifest right after the fetch,
   before the version compare and any download. A refusal logs
   `ota.phase_change ... reason=sig_refused why=` and publishes `refused` with
@@ -341,7 +342,7 @@ device. `tests/test_manifest_sig.py` and `tests/test_dist_manifest.sh` check
 the manifest `target`. `tests/test_ota_sig_dev.py` proves the dev-mode and enforce
 compile gates fire and that only the bench envs allow dev mode.
 
-Dated 2026-12-07
+Dated 2026-12-10 (enforce refuses an empty key table. Prior: 2026-12-07)
 
 Source: `lib/thesada-core/src/ota_sig_policy.h`, `lib/thesada-core/src/ota_sig_keys.h`,
 `lib/thesada-core/src/OTAUpdate.cpp` (`verifySignature`, `sigDevMode`, `sigMode`, `check`,
@@ -791,7 +792,7 @@ Source: `lib/thesada-core/src/setup_portal_policy.h`, `lib/thesada-core/src/Setu
 | Rule | Why |
 |---|---|
 | `verifyRollbackLater` returns true unless the rescue flag was set, both the clear and the commit succeeded, and the RTC restart word holds neither planned marker, in which case it returns false. A set flag is cleared either way | the Arduino core confirms a pending image when this returns false. A failed clear must keep returning true so the health gate still runs. The OTA apply and the firmware upload restart through `plannedRestart` and a slot switch restarts without a marker, so a flag a failed switch left set cannot confirm the next written image |
-| confirm on the first MQTT session this boot, WiFi or cellular, or after five minutes up, whichever comes first, unless the crash streak is already at the limit. When the other slot holds the image `proven_id` names (`otaHealthOtherProven`, by slot address), only the MQTT session confirms, and a pending image with no session after `OTA_BROKER_NEVER_MS` (15 min) is marked invalid and boots that slot (`otaHealthBrokerNeverDue`, logs `ota.state_change from=pending to=previous reason=broker_never`). With no bootable other slot it stays pending | a broker that is down, or a cellular-only unit, still has a way to keep a good image when no proven image is behind it. With one behind it, a broker outage over 15 min after an install rolls back to that image, which is known to reach the broker. Three crash resets refuse that confirm |
+| confirm on the first MQTT session this boot, WiFi or cellular, or after five minutes up, whichever comes first, unless the crash streak is already at the limit. When the other slot holds the image `proven_id` names (`otaHealthOtherProven`, by slot address), only the MQTT session confirms, and a pending image with no session after `OTA_BROKER_NEVER_MS` (15 min) is marked invalid and boots that slot (`otaHealthBrokerNeverDue`, logs `ota.state_change from=pending to=previous reason=broker_never`). A failed streak clear before that rollback is tried again a minute later, `OTA_BROKER_NEVER_TRIES` (3) times in all, then logs `ota.image_rollback_failed reason=streak_clear cause=broker_never` and leaves the image pending. An update that claims the other slot, pull or upload, ends its proven status for the boot, even if it fails (`otaHealthOtherProvenNow`), so the five-minute rule applies again. With no bootable other slot it stays pending | a broker that is down, or a cellular-only unit, still has a way to keep a good image when no proven image is behind it. With one behind it, a broker outage over 15 min after an install rolls back to that image, which is known to reach the broker. Three crash resets refuse that confirm |
 | at the crash limit, `setup` switches image before the serial wait and before MQTT can confirm. The other slot is a target only when otadata reads it `ESP_OTA_IMG_VALID`, `left_id` does not name it, and the image in it passes `esp_image_verify`. A pending image is marked invalid only when the other slot is a target; otherwise the pending image is confirmed so the bootloader cannot boot that slot. A valid image with a target zeroes the streak, sets the rescue flag to 2, sets that slot, records its release as fled and restarts; when setting the slot fails it clears the flag again. An undefined or unknown running state does not switch | one software reset stays under the limit, so the first boot of a new image can still confirm. A later crash loop is already valid, and the bootloader will not roll that back. `esp_ota_set_boot_partition` writes the chosen slot as new, so the next boot confirms it in `initArduino` only after the rescue flag is cleared. A failed clear leaves the image pending. An interrupted download leaves the other slot `VALID` in otadata with the new image's descriptor already readable, so state and descriptor alone pick a slot that cannot boot, and the flag was set before the switch failed. The image identity, not the streak, stops a later return. An undefined image is a USB flash: `boot_app0.bin` also leaves the other slot a seq-0 otadata entry, which reads undefined, so an undefined slot is never a target |
 | an unread crash streak refuses confirm and does not switch slots | a missing counter must not look like a healthy zero |
 | power-on and deep sleep clear the streak; a slot switch, a healthy confirm, and a valid image one hour up write it back to zero. Panic, watchdog, and unmarked software resets count. On a confirmed image, one that otadata reads valid or undefined, an operator restart holds, and an MQTT budget reboot holds only when the image is proven on the broker. On a pending image either one is the restart into an installed update and starts a new streak of one, and on an image whose state is unread both count. Brownout, external, SDIO, and unknown hold | the counter must survive a brownout. Three crash resets reach the limit when no boot between them stays up an hour. Config saves and other operator restarts on a confirmed image do not count, and neither do broker-outage reboots on an image that has connected before, or a long outage would boot the old image. A new image with no proven other slot is confirmed at five minutes, long before its first budget reboot after `mqtt.reboot_after_fails` failed connects, so a confirmed image that never reached the broker must count those reboots: with the default `mqtt.max_exhaust_reboots` of 3 the third one reaches the limit, and a valid image switches slots under the rule above. An undefined USB image does not switch; after the healthy hour it is marked valid, below. A budget below 3 stops rebooting first, and that image stays. A pending image counts every other reset. Its install restart starts at one because the streak before it is the installer's: a crash-looping image with no rollback target that installs a fix would hand it a streak at the limit, and the guard would roll the fix back at its first boot. One OTA reboot still stays under the limit. An image of 26.10.2 or older restarts into an update without a marker, so its install still hands the streak over. A switch that left the streak at the limit would make the next update roll back at once. The pending path with no safe other slot still confirms if that write fails, because leaving the image pending boots the slot just refused |
@@ -805,7 +806,7 @@ Source: `lib/thesada-core/src/setup_portal_policy.h`, `lib/thesada-core/src/Setu
 
 This is not the MQTT config rollback. That one restores a broker config that never connected. This one confirms the firmware image.
 
-Dated 2026-12-09 (a pending image with a proven other slot confirms only on MQTT and rolls back after 15 min without it. Prior: 2026-11-19)
+Dated 2026-12-10 (an update that claims the other slot ends its proven status, bounded broker-never retry. Prior: 2026-12-09)
 
 Source: `lib/thesada-core/src/ota_health_policy.h`, `lib/thesada-core/src/OTAUpdate.cpp`,
 `lib/thesada-core/src/SleepManager.cpp::loop` and `::sleepNow`, `lib/thesada-core/src/sleep_policy.h::sleepHeldForOta`,
@@ -2454,20 +2455,26 @@ a secret, so `config.get` and the dashboard show it.
 `TlsClient` records where each open stopped (`lastStage`: setup, dial,
 handshake, ok). After each MQTT dial that resolved, `TlsHeal::note` counts a
 setup or handshake failure only for allocator-class codes (`tlsErrorFromAlloc`:
-alloc failed, invalid MAC, GCM auth), never a timeout, a reset or a verify
-failure. A good handshake clears the count. Counts live in NVS `tls`
+alloc failed, PEM alloc failed, invalid MAC, GCM auth), never a timeout, a reset, a verify
+failure or a malformed PEM. A good handshake clears the count and the boot's
+counted mark, so the next failure counts a boot again (`tlsHealOnOk`). Counts live in NVS `tls`
 (`heal_fails`, `heal_boots`). The third counted failure restarts once if all
 of them came in one boot, and turns PSRAM off when they span two boots
 (`tlsHealOnFailure`). On a pending OTA image the restart is turned off too,
-because a restart there makes the bootloader roll the image back. Turning off
+because a restart there makes the bootloader roll the image back. A restart
+also needs both counters stored, else it turns PSRAM off as well, since an
+unstored count would restart again on every boot (`tlsHealResolve`). Turning off
 switches mbedTLS to an internal-caps calloc at once, with no restart, writes
 `tls.psram=false` through `Config::edit` and logs `tls.heal action=psram_off
-why=boots|pending saved=0|1`. Only the MQTT dial counts. Telegram, OTA and
+why=boots|pending|unsaved saved=0|1`. The counters clear only once that write
+landed (`tlsHealAfterOff`), so a failed write trips again on the next boot. Only the MQTT dial counts. Telegram, OTA and
 `net.http` failures do not.
 
 `heap` and `<prefix>/sensor/heap/*` report the internal pool and PSRAM apart
 (`main_free`, `main_max_block`, `psram_max_block`, `psram_min_free`), the
-allocator (`tls_psram`) and `alloc_fail_count`, counted by a failed-alloc hook
+allocator (`tls_psram`) and `alloc_fail_count`. With `mqtt.send_interval_s`
+pacing those six are skipped for a round that starts with messages already
+queued, so they never push a waiting alert out (`mqttHeapExtrasSkip`). `alloc_fail_count` is counted by a failed-alloc hook
 in IRAM for every caller. `heap --fail-test` asks for 64 MB to show the count
 rises. `max_alloc_block` (`ESP.getMaxAllocHeap`) and `main_max_block` both read
 internal heap, the second with the 8-bit cap. The PSRAM budget is
@@ -2482,7 +2489,9 @@ drain internal heap when PSRAM is full. A growth past the cap fails as a Lua
 memory error, shrinks and frees always pass. The first refusal logs
 `script.mem_cap used= want=` at once, and the state's close logs
 `script.mem_cap hits= drift= cap=`, `drift` counting frees larger than the
-count (a booking bug, never expected). `lua_atpanic` logs
+count (a booking bug, never expected). MQTT and EventBus callbacks build their
+arguments inside the budgeted pcall (`luaBudgetedRefCall`), so a refusal there
+logs `script.callback_error` and the state lives on. `lua_atpanic` logs
 `script.panic` before an unprotected error aborts. `PsramStatic` and `PsramArray`
 (`psram_static.h`) hold `Log::_ring`, the MQTT publish queue, subscription
 table and `cmd/config` buffer, the Telegram queue, `Shell::_parseBuf` and both
@@ -2495,9 +2504,11 @@ the IRQ stack and the WiFi blob state stay internal, and `EXT_RAM_BSS_ATTR`
 expands to nothing with the prebuilt sdkconfig.
 
 How enforced: `test/test_tls_alloc` covers `tlsAllocMode`, `tlsPsramWant`,
-`tlsHealCounts` and `tlsHealOnFailure`. `test/test_lua_mem` covers the cap.
+`tlsHealCounts`, `tlsHealOnFailure`, `tlsHealOnOk`, `tlsHealResolve` and
+`tlsHealAfterOff`. `test/test_lua_mem` covers the cap, `test/test_lua_budget_hooks`
+the protected callback call at the cap. `test/test_mqtt_topic` covers `mqttHeapExtrasSkip`.
 
-Dated 2026-12-09
+Dated 2026-12-10 (heal restart needs stored counters, clear after the config write, protected Lua callback arguments. Prior: 2026-12-09)
 
 Source: `src/main.cpp` (`setup`), `lib/thesada-core/src/tls_alloc_policy.h`,
 `lib/thesada-core/src/TlsHeal.{h,cpp}`, `lib/thesada-core/src/TlsClient.{h,cpp}`

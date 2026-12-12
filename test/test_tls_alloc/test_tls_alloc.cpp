@@ -52,6 +52,65 @@ void test_heal_spread(void) {
   TEST_ASSERT_EQUAL(255, full.fails);
 }
 
+// A PEM parse that ran out of heap is an allocator fault. A malformed PEM is not.
+void test_pem_alloc_counts(void) {
+  TEST_ASSERT_TRUE(tlsHealCounts(TLS_STAGE_SETUP, -0x1180));   // PEM_ALLOC_FAILED
+  TEST_ASSERT_FALSE(tlsHealCounts(TLS_STAGE_SETUP, -0x1080));  // PEM_NO_HEADER_FOOTER_PRESENT
+  TEST_ASSERT_FALSE(tlsHealCounts(TLS_STAGE_SETUP, -0x1100));  // PEM_INVALID_DATA
+  TEST_ASSERT_FALSE(tlsHealCounts(TLS_STAGE_SETUP, -0x1200));  // PEM_INVALID_ENC_IV
+}
+
+// A good handshake opens a new window, so the next failure this boot counts a boot again.
+void test_heal_ok_reopens_the_boot(void) {
+  TlsHealState s = {};
+  bool counted = false;
+  tlsHealOnFailure(s, !counted);
+  counted = true;
+  TEST_ASSERT_TRUE(tlsHealOnOk(s, counted));
+  TEST_ASSERT_EQUAL(0, s.fails);
+  TEST_ASSERT_EQUAL(0, s.boots);
+  TEST_ASSERT_FALSE(counted);
+  tlsHealOnFailure(s, !counted);
+  TEST_ASSERT_EQUAL(1, s.boots);
+  // Nothing counted: nothing to store.
+  TlsHealState clean = {};
+  bool c2 = true;
+  TEST_ASSERT_FALSE(tlsHealOnOk(clean, c2));
+  TEST_ASSERT_FALSE(c2);
+}
+
+// A restart needs both counters stored. Otherwise, or on a pending image, PSRAM goes off at runtime.
+void test_heal_restart_needs_saved_counters(void) {
+  const char* why = nullptr;
+  TEST_ASSERT_EQUAL(TLS_HEAL_RESTART, tlsHealResolve(TLS_HEAL_RESTART, false, true, &why));
+  TEST_ASSERT_EQUAL(TLS_HEAL_PSRAM_OFF, tlsHealResolve(TLS_HEAL_RESTART, false, false, &why));
+  TEST_ASSERT_EQUAL_STRING("unsaved", why);
+  TEST_ASSERT_EQUAL(TLS_HEAL_PSRAM_OFF, tlsHealResolve(TLS_HEAL_RESTART, true, true, &why));
+  TEST_ASSERT_EQUAL_STRING("pending", why);
+  TEST_ASSERT_EQUAL(TLS_HEAL_PSRAM_OFF, tlsHealResolve(TLS_HEAL_PSRAM_OFF, false, true, &why));
+  TEST_ASSERT_EQUAL_STRING("boots", why);
+  TEST_ASSERT_EQUAL(TLS_HEAL_NONE, tlsHealResolve(TLS_HEAL_NONE, false, false, &why));
+  // Only a restart off a pending image needs the counters stored first.
+  TEST_ASSERT_TRUE(tlsHealSaveFirst(TLS_HEAL_NONE, false));
+  TEST_ASSERT_TRUE(tlsHealSaveFirst(TLS_HEAL_RESTART, false));
+  TEST_ASSERT_FALSE(tlsHealSaveFirst(TLS_HEAL_RESTART, true));
+  TEST_ASSERT_FALSE(tlsHealSaveFirst(TLS_HEAL_PSRAM_OFF, false));
+}
+
+// The counters clear only once tls.psram=false is stored, so a failed write trips again next boot.
+void test_heal_off_clears_after_config_saved(void) {
+  TlsHealState s = {3, 2};
+  bool counted = true;
+  TEST_ASSERT_FALSE(tlsHealAfterOff(s, counted, false));
+  TEST_ASSERT_EQUAL(3, s.fails);
+  TEST_ASSERT_EQUAL(2, s.boots);
+  TEST_ASSERT_TRUE(counted);
+  TEST_ASSERT_TRUE(tlsHealAfterOff(s, counted, true));
+  TEST_ASSERT_EQUAL(0, s.fails);
+  TEST_ASSERT_EQUAL(0, s.boots);
+  TEST_ASSERT_FALSE(counted);
+}
+
 // tls.psram: absent or not a bool reads as on, a bool is taken as is.
 void test_psram_want_bounds(void) {
   bool bad = true;
@@ -78,6 +137,10 @@ int main(int, char**) {
   RUN_TEST(test_heal_counts);
   RUN_TEST(test_heal_two_boots);
   RUN_TEST(test_heal_spread);
+  RUN_TEST(test_pem_alloc_counts);
+  RUN_TEST(test_heal_ok_reopens_the_boot);
+  RUN_TEST(test_heal_restart_needs_saved_counters);
+  RUN_TEST(test_heal_off_clears_after_config_saved);
   RUN_TEST(test_psram_want_bounds);
   RUN_TEST(test_psram_not_masked);
   return UNITY_END();

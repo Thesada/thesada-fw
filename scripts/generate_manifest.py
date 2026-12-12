@@ -92,7 +92,7 @@ def write_manifest(bin_path, manifest_path, config_h, target):
         "target": target,
     }
 
-    os.makedirs(os.path.dirname(manifest_path), exist_ok=True)
+    os.makedirs(os.path.dirname(manifest_path) or ".", exist_ok=True)
     with open(manifest_path, "w") as f:
         json.dump(manifest, f, indent=2)
 

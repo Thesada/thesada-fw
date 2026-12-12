@@ -104,3 +104,9 @@ inline unsigned mqttQueueKeepAlerts(Msg* q, unsigned cap, uint8_t head, uint8_t&
   tail  = (uint8_t)((head + kept) % cap);
   return dropped;
 }
+
+// Paced extra heap stats behind waiting messages would make drop-oldest evict a queued alert.
+// in: pacing interval ms (0 = off), messages queued before the round. out: skip them.
+inline bool mqttHeapExtrasSkip(uint32_t minIntervalMs, unsigned queued) {
+  return minIntervalMs > 0 && queued > 0;
+}

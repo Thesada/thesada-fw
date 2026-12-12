@@ -41,6 +41,7 @@ inline bool tlsErrorFromAlloc(int rc) {
     case -0x2880:  // X509_ALLOC_FAILED
     case -0x3F80:  // PK_ALLOC_FAILED
     case -0x4D80:  // ECP_ALLOC_FAILED
+    case -0x1180:  // PEM_ALLOC_FAILED
     case -0x7180:  // SSL_INVALID_MAC
     case -0x0012:  // GCM_AUTH_FAILED
       return true;
@@ -72,4 +73,43 @@ inline TlsHealAction tlsHealOnFailure(TlsHealState& s, bool firstThisBoot) {
   if (firstThisBoot && s.boots < 255) s.boots++;
   if (s.fails < TLS_HEAL_FAILS) return TLS_HEAL_NONE;
   return s.boots >= TLS_HEAL_BOOTS ? TLS_HEAL_PSRAM_OFF : TLS_HEAL_RESTART;
+}
+
+// A good handshake. in/out: state, first failure this boot already counted.
+// out: true when there were counters to clear, so NVS needs the write.
+inline bool tlsHealOnOk(TlsHealState& s, bool& countedThisBoot) {
+  countedThisBoot = false;
+  if (s.fails == 0 && s.boots == 0) return false;
+  s = {};
+  return true;
+}
+
+// in: action from tlsHealOnFailure, image pending confirm. out: store the counters before acting.
+inline bool tlsHealSaveFirst(TlsHealAction act, bool pending) {
+  return act == TLS_HEAL_NONE || (act == TLS_HEAL_RESTART && !pending);
+}
+
+// A restart on a pending image rolls it back, one with unstored counters loops: both go PSRAM off.
+// in: action, pending, counters stored. out: action to take, reason for the log.
+inline TlsHealAction tlsHealResolve(TlsHealAction act, bool pending, bool saved, const char** why) {
+  const char* r = "boots";
+  TlsHealAction out = act;
+  if (act == TLS_HEAL_RESTART && pending) {
+    r = "pending";
+    out = TLS_HEAL_PSRAM_OFF;
+  } else if (act == TLS_HEAL_RESTART && !saved) {
+    r = "unsaved";
+    out = TLS_HEAL_PSRAM_OFF;
+  }
+  if (why) *why = r;
+  return out;
+}
+
+// After PSRAM went off at runtime. in/out: state, counted flag. in: tls.psram=false stored.
+// out: true when the counters were cleared.
+inline bool tlsHealAfterOff(TlsHealState& s, bool& countedThisBoot, bool configSaved) {
+  if (!configSaved) return false;
+  s = {};
+  countedThisBoot = false;
+  return true;
 }

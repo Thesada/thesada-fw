@@ -105,6 +105,9 @@ extern "C" bool verifyRollbackLater() {
 static bool _otaMqttUp = false;
 // The other slot holds the last image proven on the broker, set at boot.
 static bool _otaOtherProven = false;
+// An update claimed the other slot this boot, so its proven image is gone. Set on the update task.
+static std::atomic<bool> _otaOtherWritten{false};
+static bool otherProvenNow() { return otaHealthOtherProvenNow(_otaOtherProven, _otaOtherWritten); }
 static bool _otaPending = false;
 static bool _otaStateKnown = false;
 static uint32_t _otaRunState = 0;  // running slot's otadata state, once _otaStateKnown
@@ -483,17 +486,31 @@ static bool clearCrashStreak() {
 // A pending image that never reached the broker goes back to the proven slot. Without
 // a bootable one it stays pending, and the 5 min rule no longer applies to it.
 static void rollbackBrokerNever() {
-  static bool tried = false;
-  if (tried) return;
-  tried = true;
+  static bool done = false;
+  static uint32_t clearFails = 0;
+  static uint32_t lastFailMs = 0;
+  if (done || !otaHealthBrokerNeverRetry(clearFails, millis() - lastFailMs)) return;
   const esp_partition_t* running = esp_ota_get_running_partition();
   if (!running || !rollbackTarget(running)) {
+    done = true;
     Log::kvfe(TAG, "ota.image_rollback_failed reason=no_other_image cause=broker_never");
     return;
   }
+  // A failed clear is tried again: rolling back over it would carry the streak along.
+  if (!clearCrashStreak()) {
+    lastFailMs = millis();
+    if (++clearFails >= OTA_BROKER_NEVER_TRIES) {
+      done = true;
+      Log::kvfe(TAG, "ota.image_rollback_failed reason=streak_clear cause=broker_never tries=%lu",
+                (unsigned long)clearFails);
+    }
+    return;
+  }
+  // An upload may have claimed the other slot since the caller checked.
+  if (!otherProvenNow()) return;
+  done = true;
   Log::kvfw(TAG, "ota.state_change from=pending to=previous reason=broker_never wait_s=%lu",
             (unsigned long)(OTA_BROKER_NEVER_MS / 1000));
-  if (!clearCrashStreak()) return;
   if (esp_ota_mark_app_invalid_rollback_and_reboot() != ESP_OK) {
     Log::kvfe(TAG, "ota.image_rollback_failed state=pending cause=broker_never");
   }
@@ -625,11 +642,11 @@ void OTAUpdate::confirmIfHealthy() {
     return;
   }
   if (!_otaStreakKnown) return;
-  if (otaHealthBrokerNeverDue(true, _otaOtherProven, _otaMqttUp, millis())) {
+  if (otaHealthBrokerNeverDue(true, otherProvenNow(), _otaMqttUp, millis())) {
     rollbackBrokerNever();
     return;
   }
-  if (!otaHealthShouldMark(true, _otaMqttUp, millis(), _otaCrashStreak, _otaOtherProven)) return;
+  if (!otaHealthShouldMark(true, _otaMqttUp, millis(), _otaCrashStreak, otherProvenNow())) return;
   if (!clearCrashStreak()) return;
   if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) {
     Log::warn(TAG, "ota.image_confirm_failed");
@@ -640,7 +657,7 @@ void OTAUpdate::confirmIfHealthy() {
   dropOwnFledRecord();
 }
 
-uint32_t OTAUpdate::confirmGateMs() { return otaHealthConfirmGateMs(_otaOtherProven); }
+uint32_t OTAUpdate::confirmGateMs() { return otaHealthConfirmGateMs(otherProvenNow()); }
 
 bool OTAUpdate::awaitingConfirm() {
   if (_otaImageSettled) return false;
@@ -652,7 +669,12 @@ uint32_t OTAUpdate::_lastCheck       = 0;
 static bool _checkScheduled = false;
 static std::atomic<uint32_t> _updateOwner{OTA_OWNER_NONE};
 
-bool OTAUpdate::claimUpdate(uint32_t who)   { return otaUpdateClaim(_updateOwner, who); }
+// A claim leads to the other slot's write, pull or upload, so its proven image counts as gone.
+bool OTAUpdate::claimUpdate(uint32_t who) {
+  if (!otaUpdateClaim(_updateOwner, who)) return false;
+  _otaOtherWritten = true;
+  return true;
+}
 bool OTAUpdate::releaseUpdate(uint32_t who) { return otaUpdateRelease(_updateOwner, who); }
 uint32_t OTAUpdate::_checkIntervalMs = 21600000;  // 6 hours
 bool     OTAUpdate::_enabled         = true;
