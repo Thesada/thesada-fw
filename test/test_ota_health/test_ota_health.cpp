@@ -528,6 +528,28 @@ void test_other_slot_proven_by_address(void) {
   TEST_ASSERT_FALSE(otaHealthOtherProven(nullptr, 0, 0x10000, 0x210000));
 }
 
+// An update writes the other slot, so its proven image is gone from then on, even when
+// the write fails. The confirm then falls back to the five-minute rule.
+void test_other_slot_written_is_not_proven(void) {
+  TEST_ASSERT_TRUE(otaHealthOtherProvenNow(true, false));
+  TEST_ASSERT_FALSE(otaHealthOtherProvenNow(true, true));
+  TEST_ASSERT_FALSE(otaHealthOtherProvenNow(false, false));
+  const bool other = otaHealthOtherProvenNow(true, true);
+  TEST_ASSERT_FALSE(otaHealthBrokerNeverDue(true, other, false, OTA_BROKER_NEVER_MS));
+  TEST_ASSERT_TRUE(otaHealthShouldMark(true, false, OTA_HEALTH_MIN_MS, 0, other));
+  TEST_ASSERT_EQUAL_UINT32(OTA_HEALTH_MIN_MS, otaHealthConfirmGateMs(other));
+}
+
+// A broker-never rollback whose streak clear failed is tried again a minute later, a bounded number of times.
+void test_broker_never_retries_are_bounded(void) {
+  TEST_ASSERT_TRUE(otaHealthBrokerNeverRetry(0, 0));
+  TEST_ASSERT_FALSE(otaHealthBrokerNeverRetry(1, OTA_BROKER_NEVER_RETRY_MS - 1));
+  TEST_ASSERT_TRUE(otaHealthBrokerNeverRetry(1, OTA_BROKER_NEVER_RETRY_MS));
+  TEST_ASSERT_TRUE(otaHealthBrokerNeverRetry(OTA_BROKER_NEVER_TRIES - 1, OTA_BROKER_NEVER_RETRY_MS));
+  TEST_ASSERT_FALSE(otaHealthBrokerNeverRetry(OTA_BROKER_NEVER_TRIES, OTA_BROKER_NEVER_RETRY_MS));
+  TEST_ASSERT_FALSE(otaHealthBrokerNeverRetry(255, 0xFFFFFFFFu));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_a_confirmed_image_is_left_alone);
@@ -571,5 +593,7 @@ int main(int, char**) {
   RUN_TEST(test_old_format_record_does_not_block_a_switch);
   RUN_TEST(test_a_zero_hash_candidate_is_never_the_left_image);
   RUN_TEST(test_one_record_refuses_exactly_one_candidate);
+  RUN_TEST(test_other_slot_written_is_not_proven);
+  RUN_TEST(test_broker_never_retries_are_bounded);
   return UNITY_END();
 }

@@ -135,6 +135,17 @@ class ManifestUnchangedTest(unittest.TestCase):
         self.assertEqual(manifest["size"], 32)
         self.assertEqual(manifest["sha256"], hashlib.sha256(b"\x01" * 32).hexdigest())
 
+    # A bare file name has no directory part, so the manifest lands in the working directory.
+    def test_cli_writes_manifest_to_a_bare_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "fw.bin"), "wb") as f:
+                f.write(b"\x02" * 8)
+            r = subprocess.run([sys.executable, SCRIPT, "fw.bin", "fw.json", "esp32-owb"],
+                               cwd=d, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(os.path.join(d, "fw.json")) as f:
+                self.assertEqual(json.load(f)["size"], 8)
+
     def test_cli_fails_on_missing_bin(self):
         with tempfile.TemporaryDirectory() as d:
             r = subprocess.run([sys.executable, SCRIPT, os.path.join(d, "none.bin"),

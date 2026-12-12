@@ -9,8 +9,9 @@ Usage:
     --user     Web admin username (default: admin)
     --bin      Path to firmware binary (default: build/firmware.bin)
     --manifest Signed manifest for this binary. Its signature fields go out as
-               X-OTA-* headers. A device built with release keys refuses an
-               upload without them.
+               X-OTA-* headers. A device built with release keys and
+               OTA_SIG_ENFORCE refuses an upload without them. Keys alone
+               only log.
 
 Password is read from stdin (hidden input, not echoed).
 

@@ -2377,6 +2377,8 @@ void MQTTClient::publishHeapStats() {
   _lastHeapFree = freeHeap;
 
   char topic[MQTT_TOPIC_CAP], value[16];
+  // Read before this round queues anything: only messages already waiting count.
+  const bool skipExtra = mqttHeapExtrasSkip(_minIntervalMs, _queueCount);
 
   if (formatTopic(topic, sizeof(topic), "%s/sensor/heap/free", prefix)) {
     snprintf(value, sizeof(value), "%lu", (unsigned long)freeHeap);
@@ -2409,6 +2411,7 @@ void MQTTClient::publishHeapStats() {
       {"tls_psram", TlsHeal::mode() == TLS_ALLOC_PSRAM ? 1u : 0u},
   };
   for (const HeapStat& s : extra) {
+    if (skipExtra) break;
     if (!formatTopic(topic, sizeof(topic), "%s/sensor/heap/%s", prefix, s.suffix)) continue;
     snprintf(value, sizeof(value), "%lu", (unsigned long)s.v);
     publish(topic, value);
