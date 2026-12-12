@@ -28,13 +28,13 @@ DEV_ENVS = {"esp32-owb-debug", "esp32-s3-debug", "esp32-s3-debug-rescue"}
 TEST_KEYS = 'static const OtaSigKey OTA_SIG_KEY_TABLE[] = {{"test-0", {0}}};\n'
 
 
-def compile_keys_h(*defines, probe=""):
+def compile_keys_h(*defines, probe="", keys=TEST_KEYS):
     cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("c++")
     if not cxx:
         raise unittest.SkipTest("no C++ compiler")
     with tempfile.TemporaryDirectory() as tmp:
         with open(os.path.join(tmp, "test_keys.h"), "w") as f:
-            f.write(TEST_KEYS)
+            f.write(keys)
         src = os.path.join(tmp, "probe.cpp")
         with open(src, "w") as f:
             f.write('#include "ota_sig_keys.h"\n' + probe)
@@ -65,6 +65,13 @@ class HeaderGateTest(unittest.TestCase):
         r = compile_keys_h("OTA_SIG_ENFORCE")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("OTA_SIG_ENFORCE needs OTA_SIG_KEYS_FILE", r.stderr)
+
+    # A key file with an empty table checks nothing either.
+    def test_enforce_with_empty_key_table_fails(self):
+        r = compile_keys_h(*KEYED, "OTA_SIG_ENFORCE",
+                           keys="static const OtaSigKey OTA_SIG_KEY_TABLE[] = {};\n")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("OTA_SIG_ENFORCE needs at least one release key", r.stderr)
 
     # Keys alone observe (rollout step 2), OTA_SIG_ENFORCE refuses (step 3).
     def test_keys_default_to_observe(self):
