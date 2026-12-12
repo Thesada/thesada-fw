@@ -118,6 +118,19 @@ static int lua_mqtt_publish(lua_State* L) {
   return 0;
 }
 
+struct MqttArgs {
+  const char* topic;
+  const char* payload;
+};
+
+// Pushes (topic, payload) inside the callback's pcall. in: state, MqttArgs. out: 2.
+static int pushMqttArgs(lua_State* L, void* ctx) {
+  const MqttArgs* a = static_cast<const MqttArgs*>(ctx);
+  lua_pushstring(L, a->topic);
+  lua_pushstring(L, a->payload);
+  return 2;
+}
+
 // Subscribe to an MQTT topic with a Lua callback(topic, payload)
 static int lua_mqtt_subscribe(lua_State* L) {
   const char* topic = luaL_checkstring(L, 1);
@@ -128,10 +141,8 @@ static int lua_mqtt_subscribe(lua_State* L) {
 
   MQTTClient::subscribe(topic, [ref, gen](const char* topic, const char* payload) {
     if (!gL || ScriptEngine::generation() != gen) return;
-    lua_rawgeti(gL, LUA_REGISTRYINDEX, ref);
-    lua_pushstring(gL, topic);
-    lua_pushstring(gL, payload);
-    if (luaBudgetedCall(gL, 2, 0) != LUA_OK) {
+    MqttArgs args = {topic, payload};
+    if (luaBudgetedRefCall(gL, ref, pushMqttArgs, &args) != LUA_OK) {
       const char* err = lua_tostring(gL, -1);
       Log::kvfe("Lua", "script.callback_error source=mqtt_sub err=\"%.100s\"",
                 err ? err : "unknown");
@@ -310,9 +321,20 @@ static void jsonObjectToLuaTable(lua_State* L, JsonObject obj) {
   }
 }
 
+// Any other value as its JSON text. A Lua buffer, not a String: a memory error unwinds by
+// longjmp and skips destructors. noinline keeps its 2 KB buffer out of the recursion's frames.
+static __attribute__((noinline)) void pushJsonRaw(lua_State* L, JsonVariant v) {
+  const size_t n = measureJson(v);
+  luaL_Buffer b;
+  char* out = luaL_buffinitsize(L, &b, n + 1);
+  serializeJson(v, out, n + 1);
+  luaL_pushresultsize(&b, n);
+}
+
 // One JSON value as its Lua value: arrays and objects as tables at any depth,
 // null as nil. Shared by JSON.decode and the EventBus payloads.
 static void pushJsonVariant(lua_State* L, JsonVariant v) {
+  luaL_checkstack(L, 3, "json nesting");
   if (v.isNull()) {
     lua_pushnil(L);
   } else if (v.is<bool>()) {
@@ -334,10 +356,14 @@ static void pushJsonVariant(lua_State* L, JsonVariant v) {
       lua_settable(L, -3);
     }
   } else {
-    String json;
-    serializeJson(v, json);
-    lua_pushstring(L, json.c_str());
+    pushJsonRaw(L, v);
   }
+}
+
+// Pushes the event table inside the callback's pcall. in: state, JsonObject. out: 1.
+static int pushEventArgs(lua_State* L, void* ctx) {
+  jsonObjectToLuaTable(L, *static_cast<JsonObject*>(ctx));
+  return 1;
 }
 
 // Lua binding: EventBus.subscribe(event, callback) - generation-aware
@@ -354,14 +380,7 @@ static int lua_eventbus_subscribe(lua_State* L) {
     if (gen != ScriptEngine::generation()) return;
     if (gL == nullptr) return;
 
-    lua_rawgeti(gL, LUA_REGISTRYINDEX, ref);
-    if (!lua_isfunction(gL, -1)) {
-      lua_pop(gL, 1);
-      return;
-    }
-
-    jsonObjectToLuaTable(gL, data);
-    if (luaBudgetedCall(gL, 1, 0) != LUA_OK) {
+    if (luaBudgetedRefCall(gL, ref, pushEventArgs, &data) != LUA_OK) {
       const char* err = lua_tostring(gL, -1);
       Log::kvfe("Lua", "script.callback_error source=eventbus err=\"%.100s\"",
                 err ? err : "unknown");

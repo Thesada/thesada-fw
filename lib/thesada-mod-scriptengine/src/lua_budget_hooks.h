@@ -55,6 +55,34 @@ inline int luaBudgetedCall(lua_State* L, int nargs, int nresults) {
   return rc;
 }
 
+// Pushes a callback's arguments. in: state, context. out: how many it pushed.
+typedef int (*LuaArgPusher)(lua_State* L, void* ctx);
+
+struct LuaRefCall {
+  int ref;
+  LuaArgPusher push;
+  void* ctx;
+};
+
+// Body of luaBudgetedRefCall, run inside its pcall. A ref that holds no function is skipped.
+inline int luaRefCallBody(lua_State* L) {
+  const LuaRefCall* c = static_cast<const LuaRefCall*>(lua_touserdata(L, 1));
+  lua_pop(L, 1);
+  if (lua_rawgeti(L, LUA_REGISTRYINDEX, c->ref) != LUA_TFUNCTION) return 0;
+  const int n = c->push ? c->push(L, c->ctx) : 0;
+  lua_call(L, n, 0);
+  return 0;
+}
+
+// Calls a registry ref with its arguments built inside the budgeted pcall: a cap refusal is LUA_ERRMEM.
+// in: ref, argument pusher or nullptr, its context. out: pcall code, message on the stack if not LUA_OK.
+inline int luaBudgetedRefCall(lua_State* L, int ref, LuaArgPusher push, void* ctx) {
+  LuaRefCall c = {ref, push, ctx};
+  lua_pushcfunction(L, luaRefCallBody);
+  lua_pushlightuserdata(L, &c);
+  return luaBudgetedCall(L, 1, 0);
+}
+
 // pcall/xpcall wrapper: once the budget is spent, re-raise after the protected
 // call, so a caught budget error climbs every pcall up to luaBudgetedCall.
 inline int luaBudgetSafeCall(lua_State* L) {

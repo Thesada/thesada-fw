@@ -30,22 +30,23 @@ void TlsHeal::begin(TlsAlloc mode) {
   }
 }
 
-void TlsHeal::save() {
+bool TlsHeal::save() {
   Preferences prefs;
   if (!prefs.begin("tls", false)) {
     Log::kvfe(TAG, "tls.heal_unsaved reason=nvs");
-    return;
+    return false;
   }
-  prefs.putUChar("heal_fails", _state.fails);
-  prefs.putUChar("heal_boots", _state.boots);
+  const bool ok = prefs.putUChar("heal_fails", _state.fails) != 0 &&
+                  prefs.putUChar("heal_boots", _state.boots) != 0;
   prefs.end();
+  if (!ok) Log::kvfe(TAG, "tls.heal_unsaved reason=nvs_write");
+  return ok;
 }
 
 void TlsHeal::note(const TlsClient& c) {
   if (_mode != TLS_ALLOC_PSRAM || _acted) return;
   if (c.lastStage() == TLS_STAGE_OK) {
-    if (_state.fails == 0 && _state.boots == 0) return;
-    _state = {};
+    if (!tlsHealOnOk(_state, _countedThisBoot)) return;
     save();
     Log::kvf(TAG, "tls.heal_cleared reason=handshake_ok");
     return;
@@ -55,17 +56,20 @@ void TlsHeal::note(const TlsClient& c) {
   _countedThisBoot = true;
   Log::kvfw(TAG, "tls.heal_counted rc=-0x%04x stage=%u fails=%u boots=%u", -c.lastError(),
             (unsigned)c.lastStage(), (unsigned)_state.fails, (unsigned)_state.boots);
-  // A restart on a pending image makes the bootloader roll it back, so switch at runtime instead.
   const bool pending = OTAUpdate::awaitingConfirm();
-  if (act == TLS_HEAL_PSRAM_OFF || (act == TLS_HEAL_RESTART && pending)) {
-    psramOff(pending ? "pending" : "boots");
-    return;
-  }
-  save();
-  if (act == TLS_HEAL_RESTART) {
-    _acted = true;
-    Log::kvfw(TAG, "tls.heal action=restart fails=%u", (unsigned)_state.fails);
-    MQTTClient::scheduleReboot("tls_heal");
+  const bool saved = tlsHealSaveFirst(act, pending) && save();
+  const char* why = nullptr;
+  switch (tlsHealResolve(act, pending, saved, &why)) {
+    case TLS_HEAL_PSRAM_OFF:
+      psramOff(why);
+      return;
+    case TLS_HEAL_RESTART:
+      _acted = true;
+      Log::kvfw(TAG, "tls.heal action=restart fails=%u", (unsigned)_state.fails);
+      MQTTClient::scheduleReboot("tls_heal");
+      return;
+    default:
+      return;
   }
 }
 
@@ -76,11 +80,12 @@ void TlsHeal::psramOff(const char* why) {
       free);
   _mode  = TLS_ALLOC_INTERNAL;
   _acted = true;
-  _state = {};
-  save();
   const bool saved = Config::edit([](JsonObject cfg) {
     cfg["tls"]["psram"] = false;
     return true;
   });
+  // Cleared once the config holds, else the counts stay so the next boot trips again.
+  tlsHealAfterOff(_state, _countedThisBoot, saved);
+  save();
   Log::kvfe(TAG, "tls.heal action=psram_off why=%s saved=%d", why, saved ? 1 : 0);
 }

@@ -157,6 +157,22 @@ inline bool otaHealthOtherProven(const uint8_t* stored, size_t storedLen, uint32
   return addr == otherAddr;
 }
 
+// An update writes the other slot from its start, so a failed one leaves it unproven too.
+// in: other slot proven at boot, an update claimed the slot since. out: proven now.
+inline bool otaHealthOtherProvenNow(bool provenAtBoot, bool slotWritten) {
+  return provenAtBoot && !slotWritten;
+}
+
+// Broker-never rollbacks tried when the streak clear fails, a minute apart, before the image stays pending.
+#define OTA_BROKER_NEVER_TRIES    3u
+#define OTA_BROKER_NEVER_RETRY_MS (60u * 1000u)
+
+// in: failed clears so far, ms since the last one. out: try now.
+inline bool otaHealthBrokerNeverRetry(uint32_t failedTries, uint32_t sinceFailMs) {
+  if (failedTries == 0) return true;
+  return failedTries < OTA_BROKER_NEVER_TRIES && sinceFailMs >= OTA_BROKER_NEVER_RETRY_MS;
+}
+
 // in: pending, other slot proven, MQTT up this boot, uptime ms. out: roll back to the proven slot.
 inline bool otaHealthBrokerNeverDue(bool pending, bool otherProven, bool mqttUp, uint32_t uptimeMs) {
   return pending && otherProven && !mqttUp && uptimeMs >= OTA_BROKER_NEVER_MS;

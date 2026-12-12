@@ -33,6 +33,9 @@ static const bool kOtaSigEnforce = true;
 static const bool kOtaSigEnforce = false;
 #endif
 
+static_assert(!kOtaSigEnforce || kOtaSigKeyCount > 0,
+              "OTA_SIG_ENFORCE needs at least one release key in OTA_SIG_KEY_TABLE");
+
 // Dev mode (-DOTA_SIG_DEV_MODE) takes unsigned images on both paths. Only an
 // env with custom_ota_sig_dev = yes gets OTA_SIG_DEV_ALLOWED (ota_sig_target.py).
 #ifdef OTA_SIG_DEV_MODE

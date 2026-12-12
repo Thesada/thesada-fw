@@ -6,13 +6,15 @@
 set -euo pipefail
 cd "$(cd "$(dirname "$0")/.." && pwd)"
 
-# <file>:<call text>. luaBudgetSafeCall runs inside a budgeted call, from Lua.
+# <file>:<call text>. luaBudgetSafeCall runs inside a budgeted call, from Lua,
+# and luaRefCallBody inside the pcall luaBudgetedRefCall makes.
 # luaOpenStdLib calls a C library opener while the state is built.
 HOOKS=lib/thesada-mod-scriptengine/src/lua_budget_hooks.h
 SE=lib/thesada-mod-scriptengine/src/ScriptEngine.cpp
 ALLOWED=(
   "$HOOKS:int rc = lua_pcall(L, nargs, nresults, 0);"
   "$HOOKS:lua_call(L, n, LUA_MULTRET);"
+  "$HOOKS:lua_call(L, n, 0);"
   "$HOOKS:lua_sethook(L, luaBudgetHook, LUA_MASKCOUNT, LUA_HOOK_COUNT);"
   "lib/thesada-mod-scriptengine/src/lua_stdlibs.h:lua_call(L, 1, 1);  // a C opener, no script runs"
   "lib/thesada-mod-scriptengine/src/lua_text_load.h:return lua_load(L, reader, ud, name, \"t\");"
