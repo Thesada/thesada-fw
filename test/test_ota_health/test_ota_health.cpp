@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <unity.h>
 #include "ota_health_policy.h"
+#include "sleep_policy.h"
 
 void setUp(void) {}
 void tearDown(void) {}
@@ -511,7 +512,7 @@ void test_broker_never_rolls_back_with_proven_slot(void) {
   TEST_ASSERT_FALSE(otaHealthBrokerNeverDue(true, true, true, OTA_BROKER_NEVER_MS));
   TEST_ASSERT_FALSE(otaHealthBrokerNeverDue(true, false, false, OTA_BROKER_NEVER_MS));
   TEST_ASSERT_FALSE(otaHealthBrokerNeverDue(false, true, false, OTA_BROKER_NEVER_MS));
-  TEST_ASSERT_EQUAL_UINT32(OTA_BROKER_NEVER_MS, otaHealthConfirmGateMs(true));
+  TEST_ASSERT_EQUAL_UINT32(18u * 60u * 1000u, otaHealthConfirmGateMs(true));
   TEST_ASSERT_EQUAL_UINT32(OTA_HEALTH_MIN_MS, otaHealthConfirmGateMs(false));
 }
 
@@ -548,6 +549,16 @@ void test_broker_never_retries_are_bounded(void) {
   TEST_ASSERT_TRUE(otaHealthBrokerNeverRetry(OTA_BROKER_NEVER_TRIES - 1, OTA_BROKER_NEVER_RETRY_MS));
   TEST_ASSERT_FALSE(otaHealthBrokerNeverRetry(OTA_BROKER_NEVER_TRIES, OTA_BROKER_NEVER_RETRY_MS));
   TEST_ASSERT_FALSE(otaHealthBrokerNeverRetry(255, 0xFFFFFFFFu));
+}
+
+// Sleep holds a pending image until its last broker-never retry has run, and no longer.
+void test_sleep_hold_covers_broker_never_retries(void) {
+  const uint32_t gate = otaHealthConfirmGateMs(true);
+  const uint32_t lastTry = OTA_BROKER_NEVER_MS + (OTA_BROKER_NEVER_TRIES - 1) * OTA_BROKER_NEVER_RETRY_MS;
+  TEST_ASSERT_TRUE(sleepHeldForOta(true, lastTry, gate));
+  TEST_ASSERT_TRUE(sleepHeldForOta(true, lastTry + OTA_BROKER_NEVER_RETRY_MS / 2, gate));
+  TEST_ASSERT_FALSE(sleepHeldForOta(true, gate + SLEEP_OTA_GRACE_MS, gate));
+  TEST_ASSERT_EQUAL_UINT32(18u * 60u * 1000u, gate);
 }
 
 int main(int, char**) {
@@ -595,5 +606,6 @@ int main(int, char**) {
   RUN_TEST(test_one_record_refuses_exactly_one_candidate);
   RUN_TEST(test_other_slot_written_is_not_proven);
   RUN_TEST(test_broker_never_retries_are_bounded);
+  RUN_TEST(test_sleep_hold_covers_broker_never_retries);
   return UNITY_END();
 }

@@ -23,4 +23,6 @@ private:
   static TlsHealState _state;
   static bool         _countedThisBoot;
   static bool         _acted;
+  // The last save() failed, so NVS may hold other counters than RAM.
+  static bool         _unsaved;
 };
