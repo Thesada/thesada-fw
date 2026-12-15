@@ -16,6 +16,7 @@ TlsAlloc     TlsHeal::_mode            = TLS_ALLOC_INTERNAL;
 TlsHealState TlsHeal::_state           = {};
 bool         TlsHeal::_countedThisBoot = false;
 bool         TlsHeal::_acted           = false;
+bool         TlsHeal::_unsaved         = false;
 
 void TlsHeal::begin(TlsAlloc mode) {
   _mode = mode;
@@ -33,12 +34,14 @@ void TlsHeal::begin(TlsAlloc mode) {
 bool TlsHeal::save() {
   Preferences prefs;
   if (!prefs.begin("tls", false)) {
+    _unsaved = true;
     Log::kvfe(TAG, "tls.heal_unsaved reason=nvs");
     return false;
   }
   const bool ok = prefs.putUChar("heal_fails", _state.fails) != 0 &&
                   prefs.putUChar("heal_boots", _state.boots) != 0;
   prefs.end();
+  _unsaved = !ok;
   if (!ok) Log::kvfe(TAG, "tls.heal_unsaved reason=nvs_write");
   return ok;
 }
@@ -46,8 +49,8 @@ bool TlsHeal::save() {
 void TlsHeal::note(const TlsClient& c) {
   if (_mode != TLS_ALLOC_PSRAM || _acted) return;
   if (c.lastStage() == TLS_STAGE_OK) {
-    if (!tlsHealOnOk(_state, _countedThisBoot)) return;
-    save();
+    if (!tlsHealOnOk(_state, _countedThisBoot, _unsaved)) return;
+    if (!save()) return;
     Log::kvf(TAG, "tls.heal_cleared reason=handshake_ok");
     return;
   }
@@ -80,10 +83,7 @@ void TlsHeal::psramOff(const char* why) {
       free);
   _mode  = TLS_ALLOC_INTERNAL;
   _acted = true;
-  const bool saved = Config::edit([](JsonObject cfg) {
-    cfg["tls"]["psram"] = false;
-    return true;
-  });
+  const bool saved = Config::edit(tlsPsramStoreOff);
   // Cleared once the config holds, else the counts stay so the next boot trips again.
   tlsHealAfterOff(_state, _countedThisBoot, saved);
   save();
