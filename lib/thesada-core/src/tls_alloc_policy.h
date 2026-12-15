@@ -1,6 +1,7 @@
 // tls_alloc_policy.h: where mbedTLS allocates. Pure, host-tested in test/test_tls_alloc.
 #pragma once
 #include <stdint.h>
+#include <ArduinoJson.h>
 
 enum TlsAlloc : uint8_t { TLS_ALLOC_INTERNAL = 0, TLS_ALLOC_PSRAM = 1 };
 
@@ -76,10 +77,10 @@ inline TlsHealAction tlsHealOnFailure(TlsHealState& s, bool firstThisBoot) {
 }
 
 // A good handshake. in/out: state, first failure this boot already counted.
-// out: true when there were counters to clear, so NVS needs the write.
-inline bool tlsHealOnOk(TlsHealState& s, bool& countedThisBoot) {
+// in: an earlier store failed. out: true when NVS needs the write.
+inline bool tlsHealOnOk(TlsHealState& s, bool& countedThisBoot, bool unsaved = false) {
   countedThisBoot = false;
-  if (s.fails == 0 && s.boots == 0) return false;
+  if (s.fails == 0 && s.boots == 0) return unsaved;
   s = {};
   return true;
 }
@@ -112,4 +113,11 @@ inline bool tlsHealAfterOff(TlsHealState& s, bool& countedThisBoot, bool configS
   s = {};
   countedThisBoot = false;
   return true;
+}
+
+// Config::edit body for tls.psram=false. A scalar "tls" becomes an object.
+// in: config root. out: true once the key is stored.
+inline bool tlsPsramStoreOff(JsonObject cfg) {
+  JsonObject tls = cfg["tls"].is<JsonObject>() ? cfg["tls"].as<JsonObject>() : cfg["tls"].to<JsonObject>();
+  return tls["psram"].set(false);
 }

@@ -21,6 +21,13 @@ fi
 [ -f "$UNITY/unity.h" ] || { echo "tidy-check: Unity missing under $UNITY after pio pkg install"; exit 2; }
 [ -f "$AJSON/ArduinoJson.h" ] || { echo "tidy-check: ArduinoJson missing under $AJSON after pio pkg install"; exit 2; }
 
+# Homebrew keeps libsodium off the default paths, as scripts/pio-libsodium.py does for pio.
+SODIUM_INC=""
+if [ "$(uname -s)" = Darwin ] && command -v brew >/dev/null; then
+  sp="$(brew --prefix libsodium 2>/dev/null || true)"
+  [ -n "$sp" ] && SODIUM_INC="$sp/include"
+fi
+
 shopt -s nullglob
 units=()
 for u in test/test_*/test_*.cpp; do
@@ -43,7 +50,7 @@ if [ -n "${TIDY_BASE:-}" ]; then
   else
     picked=()
     for u in "${units[@]}"; do
-      if ! deps="$("${CXX:-c++}" -MM -std=gnu++14 -I lib/thesada-core/src -I "$UNITY" -isystem "$AJSON" "$u")"; then
+      if ! deps="$("${CXX:-c++}" -MM -std=gnu++14 -I lib/thesada-core/src -I "$UNITY" -isystem "$AJSON" ${SODIUM_INC:+-isystem "$SODIUM_INC"} "$u")"; then
         picked+=("$u")
         continue
       fi
@@ -65,12 +72,12 @@ JOBS="${TIDY_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}"
 echo "tidy-check: $TIDY over ${#units[@]} test units, $JOBS at a time, headers lib/thesada-core/src"
 logs="$(mktemp -d)"
 trap 'rm -rf "$logs"' EXIT
-export TIDY UNITY AJSON logs
+export TIDY UNITY AJSON logs SODIUM_INC
 # The static analyzer skips header-defined functions nobody in the TU calls;
 # analyze-headers makes it walk every policy function, reached or not.
 printf '%s\n' "${units[@]}" | xargs -P "$JOBS" -I{} bash -c '
   "$TIDY" --quiet --extra-arg=-Xclang --extra-arg=-analyzer-opt-analyze-headers \
-    "$1" -- -std=gnu++14 -I lib/thesada-core/src -I "$UNITY" -isystem "$AJSON" \
+    "$1" -- -std=gnu++14 -I lib/thesada-core/src -I "$UNITY" -isystem "$AJSON" ${SODIUM_INC:+-isystem "$SODIUM_INC"} \
     >"$logs/$(basename "$1").log" 2>&1 || echo "$1" >>"$logs/failed"' _ {}
 for u in "${units[@]}"; do
   log="$logs/$(basename "$u").log"

@@ -2,7 +2,7 @@
 
 Know when your wood boiler runs dry or your well pump quits, on properties where WiFi does not reach.
 
-<img src="docs/img/field-install.png" alt="Monitoring node wired in at the boiler, sensors clamped to the supply line" width="400">
+<img src="docs/img/node-top-view.jpg" alt="Monitoring node with the lid off, LILYGO board on the base carrier" width="400">
 
 A node sits on the equipment and watches it. Temperature on the lines, current draw on the pump. When something goes wrong it messages your phone. When the WiFi is out of range, which out here it usually is, it falls back to the cell network and keeps reporting.
 
