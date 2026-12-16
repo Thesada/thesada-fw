@@ -178,9 +178,11 @@ inline bool otaHealthBrokerNeverDue(bool pending, bool otherProven, bool mqttUp,
   return pending && otherProven && !mqttUp && uptimeMs >= OTA_BROKER_NEVER_MS;
 }
 
-// How long a pending image may wait for its confirm. in: other slot proven. out: ms.
+// How long a pending image may wait for its confirm, or its broker-never rollback and retries.
+// in: other slot proven. out: ms.
 inline uint32_t otaHealthConfirmGateMs(bool otherProven) {
-  return otherProven ? OTA_BROKER_NEVER_MS : OTA_HEALTH_MIN_MS;
+  return otherProven ? OTA_BROKER_NEVER_MS + OTA_BROKER_NEVER_TRIES * OTA_BROKER_NEVER_RETRY_MS
+                     : OTA_HEALTH_MIN_MS;
 }
 
 // True once uptime has run OTA_HEALTH_SETTLE_MS, and that long again since the

@@ -131,9 +131,41 @@ void test_psram_not_masked(void) {
   TEST_ASSERT_FALSE(configKeyIsSecret("psram"));
 }
 
+// A clear whose store failed is stored again by the next good handshake.
+void test_heal_ok_retries_unsaved_clear(void) {
+  TlsHealState s = {2, 1};
+  bool counted = true;
+  TEST_ASSERT_TRUE(tlsHealOnOk(s, counted, false));
+  TEST_ASSERT_EQUAL_UINT8(0, s.fails);
+  TEST_ASSERT_EQUAL_UINT8(0, s.boots);
+  TEST_ASSERT_FALSE(counted);
+  TEST_ASSERT_TRUE(tlsHealOnOk(s, counted, true));
+  TEST_ASSERT_FALSE(tlsHealOnOk(s, counted, false));
+}
+
+// tls.psram=false lands whatever "tls" held, so the next boot reads it as off.
+void test_psram_store_off_any_tls(void) {
+  const char* docs[] = {"{}", "{\"tls\":true}", "{\"tls\":\"x\"}", "{\"tls\":{\"psram\":true,\"k\":1}}"};
+  for (const char* in : docs) {
+    JsonDocument doc;
+    TEST_ASSERT_FALSE(deserializeJson(doc, in));
+    TEST_ASSERT_TRUE(tlsPsramStoreOff(doc.as<JsonObject>()));
+    JsonVariantConst want = doc["tls"]["psram"];
+    bool bad = true;
+    TEST_ASSERT_FALSE_MESSAGE(tlsPsramWant(!want.isNull(), want.is<bool>(), want | true, &bad), in);
+    TEST_ASSERT_FALSE(bad);
+  }
+  JsonDocument doc;
+  deserializeJson(doc, "{\"tls\":{\"k\":1}}");
+  tlsPsramStoreOff(doc.as<JsonObject>());
+  TEST_ASSERT_EQUAL(1, doc["tls"]["k"].as<int>());
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_alloc_mode);
+  RUN_TEST(test_heal_ok_retries_unsaved_clear);
+  RUN_TEST(test_psram_store_off_any_tls);
   RUN_TEST(test_heal_counts);
   RUN_TEST(test_heal_two_boots);
   RUN_TEST(test_heal_spread);
